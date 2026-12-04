@@ -21,6 +21,7 @@ struct SettingsView: View {
 
     private var version: String {
         let info = Bundle.main.infoDictionary
+        if let source = UpdateChecker.sourceBuild { return L("Source build \(source)", "源码构建 \(source)") }
         guard let short = info?["CFBundleShortVersionString"] as? String else { return L("Development build", "开发版本") }
         let build = info?["CFBundleVersion"] as? String
         return build.map { L("Version \(short) (\($0))", "版本 \(short)（\($0)）") } ?? L("Version \(short)", "版本 \(short)")
@@ -123,6 +124,9 @@ struct SettingsView: View {
     private var allowlistSettings: some View {
         Section {
             PortAllowlistInput()
+            Toggle(L("Show AI sessions", "显示 AI 会话"), isOn: $settings.showAISessions)
+                .help(L("Claude Code, Codex, Antigravity and Gemini CLI sessions get their own section, named after the conversation. Turn off to hide them from the list, count and sounds.",
+                        "Claude Code、Codex、Antigravity 和 Gemini CLI 会话单独成组，并以对话名称显示。关闭后将从列表、计数和提示音中隐藏。"))
         } header: {
             sectionHeader(L("Hidden Ports", "隐藏端口"),
                 help: L("Hidden from the list, search, count and change sounds. Services keep running. Return or comma to add; paste several ports at once.",
@@ -379,7 +383,10 @@ struct SettingsView: View {
                 }
             }
         } else {
-            Text(L("Development builds don't check for updates.", "开发版本不检查更新。"))
+            Text(UpdateChecker.sourceBuild == nil
+                 ? L("Development builds don't check for updates.", "开发版本不检查更新。")
+                 : L("Builds from source don't check for updates. Rebuild to pick up new releases.",
+                     "源码构建不检查更新。如需新版本，请重新构建。"))
                 .foregroundStyle(.secondary)
         }
     }

@@ -288,6 +288,9 @@ final class ProcessIconCache: ObservableObject {
 struct ProcessIconResolver {
     @MainActor
     static func resolve(for activity: Activity) -> ProcessIconType {
+        // Tier 0: a coding agent wears its tool's own icon, so the AI Sessions section reads at a glance.
+        if let agent = activity.agentSession { return agentIcon(agent.tool) }
+
         // Tier 1: Use only a bundle established as the listener's owner. A raw executable path
         // may pass through an app that merely supplies a project runtime.
         if let bundle = activity.applicationBundle, bundle.direct,
@@ -467,11 +470,36 @@ struct ProcessIconResolver {
     /// Whether it is worth sending an HTTP probe to this listener. Skips OS services and
     /// known non-HTTP daemons (databases) so we don't spam their logs with protocol errors.
     static func shouldProbeFavicon(for activity: Activity) -> Bool {
-        guard activity.inference.category != .systemService else { return false }
+        guard activity.inference.category != .systemService, activity.agentSession == nil else { return false }
         let exec = (activity.process.executablePath as NSString?)?.lastPathComponent.lowercased()
         let target = exec ?? activity.process.command.lowercased()
         let nonHTTP = ["postgres", "pg_ctl", "redis", "valkey", "keydb", "mysql", "mariadb", "mongod", "rabbitmq", "memcached"]
         return !nonHTTP.contains { target.contains($0) }
+    }
+
+    /// The installed desktop app's icon when there is one (the official artwork), else the bundled
+    /// Simple Icons mark (CC0) on a light tile, else a symbol in the brand colour.
+    @MainActor
+    static func agentIcon(_ tool: AgentTool) -> ProcessIconType {
+        for id in tool.bundleIdentifiers {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                return .appBundle(path: url.path)
+            }
+        }
+        let bundled: String? = switch tool {
+        case .claude: "AgentClaude"
+        case .gemini: "AgentGemini"
+        case .codex, .antigravity: nil
+        }
+        if let bundled, let url = Bundle.module.url(forResource: bundled, withExtension: "svg") {
+            return .imageFile(path: url.path, backgroundColor: Color(nsColor: .white))
+        }
+        return switch tool {
+        case .codex: .symbol(name: "chevron.left.forwardslash.chevron.right", color: Color(red: 0.06, green: 0.06, blue: 0.06))
+        case .antigravity: .symbol(name: "arrow.up.circle.fill", color: Color(red: 0.26, green: 0.52, blue: 0.96))
+        case .claude: .symbol(name: "sparkle", color: Color(red: 0.85, green: 0.47, blue: 0.34))
+        case .gemini: .symbol(name: "sparkles", color: Color(red: 0.56, green: 0.46, blue: 0.70))
+        }
     }
 
     @MainActor

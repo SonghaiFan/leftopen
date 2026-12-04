@@ -84,6 +84,7 @@ final class MenuModel: ObservableObject {
     private var scanLoop: Task<Void, Never>?
     private var rescanRequested = false
     private var settingsObserver: AnyCancellable?
+    private var aiSessionsObserver: AnyCancellable?
     private var languageObserver: AnyCancellable?
     private var safetyProtectionObserver: AnyCancellable?
     private var previousListeningPorts: Set<Int>?
@@ -91,10 +92,12 @@ final class MenuModel: ObservableObject {
     /// Hide a closing row optimistically until the follow-up scan confirms the result.
     var visible: ScanSnapshot {
         let ignored = Set(AppSettings.shared.ignoredPorts)
-        guard !closingActivityIDs.isEmpty || !ignored.isEmpty else { return snapshot }
+        let hideAI = !AppSettings.shared.showAISessions
+        guard !closingActivityIDs.isEmpty || !ignored.isEmpty || hideAI else { return snapshot }
         return ScanSnapshot(
             activities: snapshot.activities.filter {
                 !closingActivityIDs.contains($0.id) && !ignored.contains($0.listener.port)
+                    && !(hideAI && $0.agentSession != nil)
             },
             limitations: snapshot.limitations
         )
@@ -118,6 +121,13 @@ final class MenuModel: ObservableObject {
         _ = FixedAddressManager.shared
         Task { await refresh() }
         scheduleRefresh(AppSettings.shared.refreshInterval)
+        // Hiding AI sessions changes every count, the badge included.
+        aiSessionsObserver = AppSettings.shared.$showAISessions
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.objectWillChange.send() }
+            }
         settingsObserver = AppSettings.shared.$refreshInterval
             .dropFirst()
             .removeDuplicates()
@@ -204,7 +214,9 @@ final class MenuModel: ObservableObject {
                     }
                 }
                 let ignored = Set(AppSettings.shared.ignoredPorts)
-                let listeningPorts = Set(snapshot.activities.map(\.listener.port))
+                let listeningPorts = Set(snapshot.activities
+                    .filter { AppSettings.shared.showAISessions || $0.agentSession == nil }
+                    .map(\.listener.port))
                 if let previousListeningPorts {
                     if !listeningPorts.subtracting(previousListeningPorts).subtracting(ignored).isEmpty {
                         DoorSound.doorOpen.play()
