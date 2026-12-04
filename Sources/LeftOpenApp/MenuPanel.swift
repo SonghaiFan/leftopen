@@ -20,6 +20,9 @@ struct MenuPanel: View {
     @State private var webURLs: [String: URL] = [:]
     @State private var portlessURLs: [String: [URL]] = [:]
     @State private var portlessError: String?
+    /// Where each AI session's terminal is, looked up when its page opens.
+    @State private var sessionHosts: [String: SessionHost] = [:]
+    @State private var sessionOpenNotes: [String: String] = [:]
     @AppStorage("leftopen.portlessStateDirectory") private var portlessDirectory = "~/.portless"
     /// Sections the user folded or unfolded; the rest follow `defaultExpanded(_:)`.
     @State private var sectionExpansion: [PortCategory: Bool] = [:]
@@ -794,8 +797,11 @@ struct MenuPanel: View {
         let port = activity.listener.port
         let protection = CloseService.protectionReason(for: activity,
             safetyProtectionEnabled: settings.safetyProtectionEnabled)
-        let webURL = browserURL(for: activity)
+        let agent = activity.agentSession
+        // An agent's port is its own bridge (IDE, MCP callback), not a page to browse.
+        let webURL = agent == nil ? browserURL(for: activity) : nil
         let folder = revealTarget(for: activity)
+        let host = agent == nil ? nil : sessionHosts[activity.id]
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 12) {
@@ -811,8 +817,22 @@ struct MenuPanel: View {
                     ScopeLabel(scope: activity.scope)
                 }
 
-                if webURL != nil || folder != nil || protection == nil {
+                if webURL != nil || folder != nil || protection == nil || host?.buttonName != nil {
                     HStack(spacing: 6) {
+                        if let host, let name = host.buttonName {
+                            Button {
+                                openSession(host, for: activity)
+                            } label: {
+                                Label(L("Open in \(name)", "在 \(name) 中打开"),
+                                      systemImage: host.app?.family == .other && host.multiplexerName == nil
+                                          ? "macwindow" : "terminal")
+                            }
+                            .keyboardShortcut("o", modifiers: .command)
+                            .help(host.canSelectPane
+                                  ? L("Bring this session's \(host.displayName ?? name) pane to the front (⌘O)",
+                                      "将此会话所在的 \(host.displayName ?? name) 窗格切换到前台 (⌘O)")
+                                  : L("Bring \(name) to the front (⌘O)", "将 \(name) 切换到前台 (⌘O)"))
+                        }
                         if let webURL {
                             Button {
                                 NSWorkspace.shared.open(webURL)
@@ -856,6 +876,13 @@ struct MenuPanel: View {
                     .controlSize(.small)
                 }
 
+                if let note = sessionOpenNotes[activity.id] {
+                    Text(note)
+                        .font(AppAppearance.secondary)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if let protection {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "lock.fill")
@@ -876,7 +903,24 @@ struct MenuPanel: View {
 
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
-                    infoRow(L("Command", "命令"), activity.process.command)
+                    if let agent {
+                        if let name = agent.name, !name.isEmpty {
+                            infoRow(L("Session", "会话"), name)
+                        }
+                        infoRow(L("Tool", "工具"), toolDescription(agent, command: activity.process.command))
+                        if let status = statusDescription(agent) {
+                            infoRow(L("Status", "状态"), status)
+                        }
+                        if let id = agent.sessionID {
+                            infoRow(L("Session ID", "会话 ID"), id)
+                        }
+                        if let terminal = host?.displayName {
+                            let tty = host?.tty.map { " · " + ($0 as NSString).lastPathComponent } ?? ""
+                            infoRow(L("Terminal", "终端"), terminal + tty)
+                        }
+                    } else {
+                        infoRow(L("Command", "命令"), activity.process.command)
+                    }
                     infoRow("PID", String(activity.process.pid))
                     if let uptime = activity.process.uptime {
                         infoRow(L("Uptime", "运行时长"), uptime)
@@ -892,9 +936,11 @@ struct MenuPanel: View {
                     }
                 }
 
-                Divider()
-                PortlessProjectView(activity: activity, webURL: webURLs[activity.id],
-                                    urls: portlessURLs[activity.id] ?? [], readError: portlessError)
+                if agent == nil {
+                    Divider()
+                    PortlessProjectView(activity: activity, webURL: webURLs[activity.id],
+                                        urls: portlessURLs[activity.id] ?? [], readError: portlessError)
+                }
 
                 Divider()
                 DisclosureGroup(L("Owner evidence", "归属证据"), isExpanded: $evidenceExpanded) {
@@ -922,6 +968,7 @@ struct MenuPanel: View {
             }
             .padding(14)
         }
+        .task(id: activity.id) { await resolveSessionHost(activity) }
     }
 
     private var vanishedPage: some View {
@@ -1166,6 +1213,47 @@ struct MenuPanel: View {
         }
     }
 
+    // MARK: - AI Sessions
+
+    /// Looks the host up off the main thread; it reads a few processes and bundles.
+    private func resolveSessionHost(_ activity: Activity) async {
+        guard activity.agentSession != nil else { return }
+        let pid = activity.process.pid
+        let host = await Task.detached(priority: .userInitiated) {
+            SessionHostResolver.resolve(pid: pid, probe: .live)
+        }.value
+        guard !Task.isCancelled else { return }
+        sessionHosts[activity.id] = host
+    }
+
+    private func openSession(_ host: SessionHost, for activity: Activity) {
+        sessionOpenNotes[activity.id] = nil
+        Task {
+            switch await SessionFocuser.open(host) {
+            case .selected, .appOnly(hint: nil):
+                sessionOpenNotes[activity.id] = nil
+            case let .appOnly(hint?):
+                sessionOpenNotes[activity.id] = hint
+            case let .failed(message):
+                sessionOpenNotes[activity.id] = message
+            }
+        }
+    }
+
+    /// Claude Code's executable is named after its version (`2.1.332`).
+    private func toolDescription(_ agent: AgentSession, command: String) -> String {
+        let isVersion = !command.isEmpty && command.allSatisfy { $0.isNumber || $0 == "." } && command.contains(".")
+        return isVersion ? "\(agent.tool.displayName) \(command)" : agent.tool.displayName
+    }
+
+    private func statusDescription(_ agent: AgentSession) -> String? {
+        switch agent.isWorking {
+        case true?: L("Working", "工作中")
+        case false?: L("Idle", "空闲")
+        case nil: agent.status
+        }
+    }
+
     private func browserURL(for activity: Activity) -> URL? {
         if let binding = fixed.binding(for: activity), let url = fixed.urls[binding.id] { return url }
         return webURLs[activity.id]
@@ -1299,6 +1387,17 @@ private struct ListenerGroup: Identifiable {
     var subtitle: String {
         if pids.count > 1 { return L("\(pids.count) processes", "\(pids.count) 个进程") }
         let pid = "PID \(primary.process.pid)"
+        if let agent = primary.agentSession {
+            // The title is the conversation; say which tool, where it runs and whether it's busy.
+            var parts = [agent.tool.displayName]
+            if let cwd = primary.process.cwd, cwd != "/", cwd != NSHomeDirectory() { parts.append(compactPath(cwd)) }
+            switch agent.isWorking {
+            case true?: parts.append(L("Working", "运行中"))
+            case false?: parts.append(L("Idle", "空闲"))
+            case nil: parts.append(pid)
+            }
+            return parts.joined(separator: " · ")
+        }
         if primary.editorPreview != nil, let app = primary.applicationBundle {
             return "\(app.name) · \(pid)"
         }

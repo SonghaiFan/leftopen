@@ -93,6 +93,10 @@ func printDetail(port: Int, activities: [Activity]) {
         if let bundle = activity.applicationBundle {
             print("App bundle: \(compactPath(bundle.path))")
         }
+        if activity.agentSession != nil,
+           let host = SessionHostResolver.resolve(pid: activity.process.pid, probe: .live)?.displayName {
+            print("Terminal:   \(host)")
+        }
         if !activity.parentChain.isEmpty {
             let chain = activity.parentChain.map { "\($0.command) (\($0.pid))" }.joined(separator: " → ")
             print("Parents:    \(chain)")
@@ -226,6 +230,13 @@ func printJSON(snapshot: ScanSnapshot) {
         if let m = a.projectMarker {
             item["project"] = ["name": m.name, "root": m.root, "source": m.source]
         }
+        if let agent = a.agentSession {
+            item["agentSession"] = ["tool": agent.tool.rawValue, "toolName": agent.tool.displayName,
+                                    "name": agent.name as Any, "sessionId": agent.sessionID as Any,
+                                    "status": agent.status as Any,
+                                    "terminal": SessionHostResolver.resolve(pid: a.process.pid, probe: .live)?
+                                        .displayName as Any]
+        }
         list.append(item)
     }
     let dict: [String: Any] = [
@@ -303,6 +314,7 @@ Usage:
 
 Options:
   --projects             Show dev project ports only
+  --no-ai                Hide AI sessions (Claude Code, Codex, Antigravity, Gemini CLI)
   --pid <pid>            Select a PID when multiple processes share a port
   --dry-run              Preview a close without signalling anything
   --yes, -y              Confirm a close without an interactive prompt
@@ -327,7 +339,11 @@ if args.contains("-v") || args.contains("--version") {
 
 let snapshot: ScanSnapshot
 do {
-    snapshot = try Scanner.scan()
+    let scanned = try Scanner.scan()
+    // --no-ai hides coding-agent sessions (Claude Code, Codex…) everywhere, closing included.
+    snapshot = args.contains("--no-ai")
+        ? ScanSnapshot(activities: scanned.activities.filter { $0.agentSession == nil }, limitations: scanned.limitations)
+        : scanned
 } catch {
     print("\(red("ERROR")) Scan failed: \(error.localizedDescription)")
     exit(1)

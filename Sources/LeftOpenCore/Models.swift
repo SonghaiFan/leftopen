@@ -127,6 +127,8 @@ public struct Activity: Sendable, Equatable, Identifiable {
     public let inference: OwnerInference
     public var editorPreview: EditorPreview? = nil
     public var launchdJob: LaunchdJob? = nil
+    /// Set when the listener is a coding agent's own process (Claude Code, Codex…).
+    public var agentSession: AgentSession? = nil
 
     public var id: String { "\(listener.port):\(listener.pid)" }
 

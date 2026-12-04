@@ -20,6 +20,12 @@ LeftOpen is a native macOS Sonoma (14.0+) SwiftUI menu bar app (`LeftOpenApp`) a
 
 LeftOpen 是面向 macOS Sonoma (14.0+) 的原生 SwiftUI 菜单栏应用（`LeftOpenApp`）与共享引擎命令行工具（`leftopen`），用于识别监听端口对应的项目与进程，并可通过内置 Portless 管理固定 `.localhost` HTTPS 地址。终端用户介绍、Homebrew 安装（`brew install --cask songhaifan/tap/leftopen`）与使用说明请访问 [leftopen.songhai.site](https://leftopen.songhai.site/)（完整卸载见 [docs/uninstall.md](docs/uninstall.md)）。
 
+### AI Sessions / AI 会话
+
+Coding-agent processes (Claude Code, Codex, Antigravity, Gemini CLI) get their own **AI Sessions** section, titled with the conversation's name and shown with the tool's icon. Names come from each tool's own local records, read only: `~/.claude/sessions/<pid>.json`, `~/.codex/session_index.jsonl`, and Antigravity's `conversation_summaries.db`. They are never treated as project servers, so "Close All" and `leftopen close --all-projects` leave them alone. Turn them off in Settings › Ports › Show AI sessions, or pass `--no-ai` to the CLI.
+
+Claude Code、Codex、Antigravity、Gemini CLI 等编程助手进程单独显示在 **AI 会话** 分组中，以对话名称和对应工具的图标显示。名称只读取各工具的本地记录。它们不会被当作项目服务器，因此“全部关闭”和 `leftopen close --all-projects` 不会关闭它们。可在 设置 › 端口 › 显示 AI 会话 中关闭，或在命令行使用 `--no-ai`。
+
 ## Quick Start / 本地运行
 
 Prerequisites: macOS 14.0+, Swift 6.0 (Xcode Command Line Tools), and Python 3 (for dev and packaging helper scripts).
@@ -78,7 +84,7 @@ Resources/ & docs/      App icon, Info.plist, Homebrew/Portless assets, landing 
 
 ## License / 许可证
 
-[MIT License](LICENSE). Bundled [Portless](https://github.com/vercel-labs/portless) (Apache-2.0) and Node.js runtimes ship with their respective licenses.
+[MIT License](LICENSE). Bundled [Portless](https://github.com/vercel-labs/portless) (Apache-2.0) and Node.js runtimes ship with their respective licenses. Claude and Google Gemini fallback marks (used only when the tool's app is not installed) come from [Simple Icons](https://simpleicons.org) (CC0-1.0); the trademarks belong to their owners.
 
 采用 [MIT 许可证](LICENSE)。随附的 [Portless](https://github.com/vercel-labs/portless)（Apache-2.0）与 Node.js 运行时各自保留其原始许可证。
 
