@@ -705,6 +705,7 @@ struct MenuPanel: View {
                         icon: group.primary,
                         title: group.primary.inference.label,
                         subtitle: group.subtitle,
+                        computerUse: group.primary.agentSession?.computerUse,
                         isLAN: group.scope == .lan,
                         closeFailed: model.awaitsForceClose(group.primary),
                         allowsSwipe: false,
@@ -731,6 +732,7 @@ struct MenuPanel: View {
                     icon: activity,
                     title: activity.inference.label,
                     subtitle: fixed.binding(for: activity).map { "\($0.name).localhost" } ?? group.subtitle,
+                    computerUse: activity.agentSession?.computerUse,
                     fixedName: fixed.binding(for: activity)?.name,
                     trailing: activity.process.compactUptime,
                     isLAN: activity.scope == .lan,
@@ -910,6 +912,9 @@ struct MenuPanel: View {
                         infoRow(L("Tool", "工具"), toolDescription(agent, command: activity.process.command))
                         if let status = statusDescription(agent) {
                             infoRow(L("Status", "状态"), status)
+                        }
+                        if let hold = agent.computerUse {
+                            infoRow(L("Computer use", "电脑操控"), hold.summary())
                         }
                         if let id = agent.sessionID {
                             infoRow(L("Session ID", "会话 ID"), id)
@@ -1418,6 +1423,8 @@ private struct PortRow: View {
     var icon: Activity?
     let title: String
     var subtitle: String?
+    /// Shown beside the title: the session that holds screen control.
+    var computerUse: ComputerUseHold?
     var fixedName: String?
     var trailing: String?
     var isLAN = false
@@ -1539,9 +1546,15 @@ private struct PortRow: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(AppAppearance.body.weight(.medium))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(AppAppearance.body.weight(.medium))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if let computerUse {
+                        ComputerUseBadge(hold: computerUse)
+                    }
+                }
                 if let subtitle {
                     Text(subtitle)
                         .font(AppAppearance.secondary)
@@ -2045,5 +2058,28 @@ struct ProjectShortcutGrid<Content: View>: View {
                   alignment: .leading, spacing: 4) {
             content()
         }
+    }
+}
+
+/// A screen-control icon and "Active"/"Standby" beside the title of the session that holds screen control.
+private struct ComputerUseBadge: View {
+    let hold: ComputerUseHold
+
+    var body: some View {
+        let active = hold.state == .active
+        HStack(spacing: 3) {
+            Image(systemName: "cursorarrow.rays")
+            Text(hold.stateLabel)
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(active ? Color.green : Color.secondary)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1)
+        .background((active ? Color.green : Color.secondary).opacity(0.15), in: Capsule())
+        .lineLimit(1)
+        .fixedSize()
+        .help(L("Computer use", "电脑操控") + ": " + hold.summary())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(L("Computer use", "电脑操控") + ", " + hold.summary())
     }
 }

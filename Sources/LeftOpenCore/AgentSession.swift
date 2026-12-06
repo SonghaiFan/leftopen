@@ -36,6 +36,8 @@ public struct AgentSession: Sendable, Equatable {
     public let sessionID: String?
     /// "busy" or "idle" where the tool records it (Claude Code).
     public let status: String?
+    /// Set on the one session that holds macOS screen control.
+    public var computerUse: ComputerUseHold? = nil
 
     public init(tool: AgentTool, name: String?, sessionID: String?, status: String?) {
         self.tool = tool
@@ -46,7 +48,7 @@ public struct AgentSession: Sendable, Equatable {
 
     public var isWorking: Bool? {
         switch status?.lowercased() {
-        case "busy", "working", "running": true
+        case "busy", "working", "running", "shell": true
         case "idle", "waiting": false
         default: nil
         }
@@ -68,6 +70,8 @@ public final class AgentSessionDetector: @unchecked Sendable {
     private var codexNames: [String: String]?
     private var antigravityTitles: [String: String] = [:]
     private var antigravityLoaded = false
+    private lazy var computerUseLock: ComputerUseLock.Lock? = FileManager.default
+        .contents(atPath: ComputerUseLock.lockPath(home: home)).flatMap(ComputerUseLock.parse)
 
     /// `openFiles` lists a process's open file paths (only asked for Codex, whose session id may
     /// live only in the rollout file it writes).
@@ -118,8 +122,13 @@ public final class AgentSessionDetector: @unchecked Sendable {
               (json["pid"] as? Int).map({ Int32($0) == process.pid }) ?? true
         else { return AgentSession(tool: .claude, name: nil, sessionID: nil, status: nil) }
         let name = (json["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return AgentSession(tool: .claude, name: name?.isEmpty == false ? name : nil,
-                            sessionID: json["sessionId"] as? String, status: json["status"] as? String)
+        var session = AgentSession(tool: .claude, name: name?.isEmpty == false ? name : nil,
+                                   sessionID: json["sessionId"] as? String, status: json["status"] as? String)
+        if let lock = computerUseLock, let id = session.sessionID {
+            session.computerUse = ComputerUseLock.hold(lock: lock, pid: process.pid, sessionID: id,
+                isWorking: session.isWorking, transcriptTail: { [home] in ComputerUseLock.transcriptTail(sessionID: id, home: home) })
+        }
+        return session
     }
 
     // MARK: Codex

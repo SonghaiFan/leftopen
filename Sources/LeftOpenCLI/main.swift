@@ -93,6 +93,9 @@ func printDetail(port: Int, activities: [Activity]) {
         if let bundle = activity.applicationBundle {
             print("App bundle: \(compactPath(bundle.path))")
         }
+        if let hold = activity.agentSession?.computerUse {
+            print("Computer use: \(hold.summary())")
+        }
         if activity.agentSession != nil,
            let host = SessionHostResolver.resolve(pid: activity.process.pid, probe: .live)?.displayName {
             print("Terminal:   \(host)")
@@ -234,6 +237,10 @@ func printJSON(snapshot: ScanSnapshot) {
             item["agentSession"] = ["tool": agent.tool.rawValue, "toolName": agent.tool.displayName,
                                     "name": agent.name as Any, "sessionId": agent.sessionID as Any,
                                     "status": agent.status as Any,
+                                    "computerUse": agent.computerUse.map { hold -> [String: Any] in
+                                        ["state": hold.state.rawValue,
+                                         "acquiredAt": ISO8601DateFormatter().string(from: hold.acquiredAt),
+                                         "lastUsedAt": ISO8601DateFormatter().string(from: hold.lastUsedAt)] } as Any,
                                     "terminal": SessionHostResolver.resolve(pid: a.process.pid, probe: .live)?
                                         .displayName as Any]
         }
