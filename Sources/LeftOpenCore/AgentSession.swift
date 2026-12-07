@@ -249,27 +249,39 @@ public final class AgentSessionDetector: @unchecked Sendable {
 
     private static func readAntigravityConversations(dbPath: String) -> [String: AntigravityConversation] {
         guard FileManager.default.fileExists(atPath: dbPath) else { return [:] }
+        // The store is in WAL mode. A read-only reader can't create the -shm file, so once agy has
+        // closed it (and removed it) a plain read-only open fails; with no WAL left to replay,
+        // reading the file as immutable is exact.
+        return readAntigravityConversations(dbPath: dbPath, options: "mode=ro")
+            ?? readAntigravityConversations(dbPath: dbPath, options: "immutable=1") ?? [:]
+    }
+
+    private static func readAntigravityConversations(dbPath: String, options: String) -> [String: AntigravityConversation]? {
         var db: OpaquePointer?
-        let uri = "file:\(dbPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbPath)?mode=ro"
+        let uri = "file:\(dbPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbPath)?\(options)"
         guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
             sqlite3_close(db)
-            return [:]
+            return nil
         }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 200)
         var statement: OpaquePointer?
         // Older stores have no parent column.
-        let hasParent = sqlite3_prepare_v2(db, "SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries",
-                                           -1, &statement, nil) == SQLITE_OK
-        if !hasParent {
+        var hasParent = true
+        if sqlite3_prepare_v2(db, "SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries",
+                              -1, &statement, nil) != SQLITE_OK {
             sqlite3_finalize(statement)
             statement = nil
+            hasParent = false
             guard sqlite3_prepare_v2(db, "SELECT conversation_id, title FROM conversation_summaries",
-                                     -1, &statement, nil) == SQLITE_OK else { return [:] }
+                                     -1, &statement, nil) == SQLITE_OK else { return nil }
         }
         defer { sqlite3_finalize(statement) }
         var conversations: [String: AntigravityConversation] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { return nil }
             guard let idText = sqlite3_column_text(statement, 0) else { continue }
             let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
             let parent = hasParent ? sqlite3_column_text(statement, 2).map { String(cString: $0) } ?? "" : ""

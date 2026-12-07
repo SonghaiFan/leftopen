@@ -87,12 +87,17 @@ final class AgentSessionTests: XCTestCase {
         let main = "129e3e82-445a-4b44-917d-395ce04a3ef6", sub = "ec9f1073-7b22-4305-9a3f-fd86c8b15971"
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(store + "/conversation_summaries.db", &db), SQLITE_OK)
+        // agy keeps the store in WAL mode; closing it removes the -wal/-shm files a read-only open needs.
+        sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nil, nil, nil)
         sqlite3_exec(db, "CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT '', " +
                          "parent_conversation_id text NOT NULL DEFAULT '');" +
                          "INSERT INTO conversation_summaries VALUES ('\(main)', 'Portfolio', '');" +
                          "INSERT INTO conversation_summaries VALUES ('\(sub)', '', '\(main)');",
                      nil, nil, nil)
+        sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
         sqlite3_close(db)
+        // macOS's SQLite keeps them; agy's doesn't.
+        for suffix in ["-wal", "-shm"] { try? FileManager.default.removeItem(atPath: store + "/conversation_summaries.db" + suffix) }
         let agy = process(pid: 5, command: "agy", path: "/Users/x/.local/bin/agy", args: "agy")
 
         // The open conversation database names it.
