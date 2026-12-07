@@ -821,6 +821,7 @@ struct MenuPanel: View {
                     ScopeLabel(scope: activity.scope)
                 }
 
+                let showsBrowserButton = BrowserFocuser.canFocus(agent?.browserUse)
                 if webURL != nil || folder != nil || protection == nil || host?.buttonName != nil {
                     HStack(spacing: 6) {
                         if let host, let name = host.buttonName {
@@ -836,6 +837,15 @@ struct MenuPanel: View {
                                   ? L("Bring this session's \(host.displayName ?? name) pane to the front (⌘O)",
                                       "将此会话所在的 \(host.displayName ?? name) 窗格切换到前台 (⌘O)")
                                   : L("Bring \(name) to the front (⌘O)", "将 \(name) 切换到前台 (⌘O)"))
+                        }
+                        if showsBrowserButton, let browser = agent?.browserUse {
+                            Button {
+                                BrowserFocuser.focus(browser)
+                            } label: {
+                                Label(L("Browser", "浏览器"), systemImage: "globe")
+                            }
+                            .help(L("Show the \(browser.tool.displayName) browser this session uses", "显示此会话使用的 \(browser.tool.displayName) 浏览器"))
+                            .accessibilityLabel(L("Show Browser", "显示浏览器"))
                         }
                         if let webURL {
                             Button {
@@ -857,6 +867,8 @@ struct MenuPanel: View {
                                 reveal(folder)
                             } label: {
                                 Label(L("Reveal", "显示"), systemImage: "folder")
+                                    // Room for the session's Browser button.
+                                    .labelStyle(showsBrowserButton ? AnyLabelStyle(.iconOnly) : AnyLabelStyle(.titleAndIcon))
                             }
                             .help(L("Reveal \(compactPath(folder)) in Finder", "在访达中显示 \(compactPath(folder))"))
                         }
@@ -1503,6 +1515,9 @@ private struct PortRow: View {
             .accessibilityAddTraits(onSelect == nil ? [] : .isButton)
             .accessibilityAction { onSelect?() }
             .accessibilityActions {
+                if let browserUse, BrowserFocuser.canFocus(browserUse) {
+                    Button(L("Show Browser", "显示浏览器")) { BrowserFocuser.focus(browserUse) }
+                }
                 if let onFixedAddress {
                     Button(fixedName == nil ? L("Fixed address", "固定地址") : L("Unlink", "停用地址"), action: onFixedAddress)
                 }
@@ -1562,7 +1577,8 @@ private struct PortRow: View {
                         ComputerUseBadge(hold: computerUse)
                     }
                     if let browserUse {
-                        BrowserUseBadge(use: browserUse)
+                        BrowserUseBadge(use: browserUse,
+                                        onShow: BrowserFocuser.canFocus(browserUse) ? { BrowserFocuser.focus(browserUse) } : nil)
                     }
                 }
                 if let subtitle {
@@ -2071,13 +2087,38 @@ struct ProjectShortcutGrid<Content: View>: View {
     }
 }
 
-/// A globe and "Active"/"Open"/"Recent" beside the title of a session that uses a browser.
+/// A globe and "Active"/"Open"/"Recent" beside the title of a session that uses a browser. When the
+/// browser can be brought forward, the badge is a button that does it; the row's own click still
+/// opens the details everywhere else.
 private struct BrowserUseBadge: View {
     let use: BrowserUse
+    var onShow: (() -> Void)?
+
+    private var detail: String { L("Browser use", "浏览器操控") + " · " + use.summary() }
 
     var body: some View {
+        if let onShow {
+            Button(action: onShow) { capsule }
+                .buttonStyle(.plain)
+                // A taller hit target than the capsule, without changing the row's layout.
+                .padding(.vertical, 12)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+                .padding(.vertical, -12)
+                .padding(.horizontal, -4)
+                .help(detail + "\n" + L("Click to show the browser", "点按以显示浏览器"))
+                .accessibilityLabel(L("Show Browser", "显示浏览器") + ", " + detail)
+        } else {
+            capsule
+                .help(detail)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(detail)
+        }
+    }
+
+    private var capsule: some View {
         let tint = use.state == .active ? Color.green : use.state == .open ? Color.blue : Color.secondary
-        HStack(spacing: 3) {
+        return HStack(spacing: 3) {
             Image(systemName: "globe")
             Text(use.stateLabel)
         }
@@ -2088,9 +2129,6 @@ private struct BrowserUseBadge: View {
         .background(tint.opacity(0.15), in: Capsule())
         .lineLimit(1)
         .fixedSize()
-        .help(L("Browser use", "浏览器操控") + ": " + use.summary())
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(L("Browser use", "浏览器操控") + ", " + use.summary())
     }
 }
 
@@ -2111,8 +2149,19 @@ private struct ComputerUseBadge: View {
         .background((active ? Color.green : Color.secondary).opacity(0.15), in: Capsule())
         .lineLimit(1)
         .fixedSize()
-        .help(L("Computer use", "电脑操控") + ": " + hold.summary())
+        .help(L("Computer use", "电脑操控") + " · " + hold.summary())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(L("Computer use", "电脑操控") + ", " + hold.summary())
     }
+}
+
+/// Lets one label switch between styles.
+private struct AnyLabelStyle: LabelStyle {
+    private let make: (Configuration) -> AnyView
+
+    init<S: LabelStyle>(_ style: S) {
+        make = { AnyView(style.makeBody(configuration: $0)) }
+    }
+
+    func makeBody(configuration: Configuration) -> some View { make(configuration) }
 }
