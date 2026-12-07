@@ -557,6 +557,19 @@ Options:
 """)
 }
 
+/// The version of the app bundle this CLI ships in. `leftopen` is usually a symlink into
+/// LeftOpen.app, so resolve it before looking for Info.plist. Builds from source carry
+/// LeftOpenSourceBuild (git describe), which is newer than the plist's version.
+func cliVersion() -> String {
+    // argv[0] is just "leftopen" when run from PATH, so ask the loader for the real path.
+    let executable = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath()
+    let plist = executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
+    let info = NSDictionary(contentsOf: plist) as? [String: Any]
+    if let build = info?["LeftOpenSourceBuild"] as? String { return "LeftOpen \(build) (source build)" }
+    if let version = info?["CFBundleShortVersionString"] as? String { return "LeftOpen \(version)" }
+    return "LeftOpen (development build)"
+}
+
 // Main execution
 let args = Array(CommandLine.arguments.dropFirst())
 
@@ -566,7 +579,7 @@ if args.contains("-h") || args.contains("--help") {
 }
 
 if args.contains("-v") || args.contains("--version") {
-    print("LeftOpen 0.4.2")
+    print(cliVersion())
     exit(0)
 }
 
