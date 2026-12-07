@@ -96,6 +96,9 @@ func printDetail(port: Int, activities: [Activity]) {
         if let hold = activity.agentSession?.computerUse {
             print("Computer use: \(hold.summary())")
         }
+        if let browser = activity.agentSession?.browserUse {
+            print("Browser use: \(browser.summary())")
+        }
         if activity.agentSession != nil,
            let host = SessionHostResolver.resolve(pid: activity.process.pid, probe: .live)?.displayName {
             print("Terminal:   \(host)")
@@ -241,6 +244,10 @@ func printJSON(snapshot: ScanSnapshot) {
                                         ["state": hold.state.rawValue,
                                          "acquiredAt": ISO8601DateFormatter().string(from: hold.acquiredAt),
                                          "lastUsedAt": ISO8601DateFormatter().string(from: hold.lastUsedAt)] } as Any,
+                                    "browserUse": agent.browserUse.map { use -> [String: Any] in
+                                        ["state": use.state.rawValue, "tool": use.tool.rawValue,
+                                         "lastUsedAt": use.lastUsedAt.map { ISO8601DateFormatter().string(from: $0) } as Any,
+                                         "browserPID": use.browserPID as Any] } as Any,
                                     "terminal": SessionHostResolver.resolve(pid: a.process.pid, probe: .live)?
                                         .displayName as Any]
         }

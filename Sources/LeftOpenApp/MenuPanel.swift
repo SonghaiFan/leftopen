@@ -706,6 +706,7 @@ struct MenuPanel: View {
                         title: group.primary.inference.label,
                         subtitle: group.subtitle,
                         computerUse: group.primary.agentSession?.computerUse,
+                        browserUse: group.primary.agentSession?.browserUse,
                         isLAN: group.scope == .lan,
                         closeFailed: model.awaitsForceClose(group.primary),
                         allowsSwipe: false,
@@ -733,6 +734,7 @@ struct MenuPanel: View {
                     title: activity.inference.label,
                     subtitle: fixed.binding(for: activity).map { "\($0.name).localhost" } ?? group.subtitle,
                     computerUse: activity.agentSession?.computerUse,
+                    browserUse: activity.agentSession?.browserUse,
                     fixedName: fixed.binding(for: activity)?.name,
                     trailing: activity.process.compactUptime,
                     isLAN: activity.scope == .lan,
@@ -915,6 +917,9 @@ struct MenuPanel: View {
                         }
                         if let hold = agent.computerUse {
                             infoRow(L("Computer use", "电脑操控"), hold.summary())
+                        }
+                        if let browser = agent.browserUse {
+                            infoRow(L("Browser use", "浏览器操控"), browser.summary())
                         }
                         if let id = agent.sessionID {
                             infoRow(L("Session ID", "会话 ID"), id)
@@ -1425,6 +1430,8 @@ private struct PortRow: View {
     var subtitle: String?
     /// Shown beside the title: the session that holds screen control.
     var computerUse: ComputerUseHold?
+    /// Shown beside the title: the session drives, or keeps open, a browser.
+    var browserUse: BrowserUse?
     var fixedName: String?
     var trailing: String?
     var isLAN = false
@@ -1553,6 +1560,9 @@ private struct PortRow: View {
                         .layoutPriority(1)
                     if let computerUse {
                         ComputerUseBadge(hold: computerUse)
+                    }
+                    if let browserUse {
+                        BrowserUseBadge(use: browserUse)
                     }
                 }
                 if let subtitle {
@@ -2058,6 +2068,29 @@ struct ProjectShortcutGrid<Content: View>: View {
                   alignment: .leading, spacing: 4) {
             content()
         }
+    }
+}
+
+/// A globe and "Active"/"Open"/"Recent" beside the title of a session that uses a browser.
+private struct BrowserUseBadge: View {
+    let use: BrowserUse
+
+    var body: some View {
+        let tint = use.state == .active ? Color.green : use.state == .open ? Color.blue : Color.secondary
+        HStack(spacing: 3) {
+            Image(systemName: "globe")
+            Text(use.stateLabel)
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1)
+        .background(tint.opacity(0.15), in: Capsule())
+        .lineLimit(1)
+        .fixedSize()
+        .help(L("Browser use", "浏览器操控") + ": " + use.summary())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(L("Browser use", "浏览器操控") + ", " + use.summary())
     }
 }
 

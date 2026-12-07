@@ -7,10 +7,6 @@ final class ComputerUseTests: XCTestCase {
         ComputerUseLock.Lock(sessionID: "s-1", pid: 36008, acquiredAt: acquired)
     }
 
-    private func line(_ stamp: String, tool: String) -> String {
-        #"{"type":"assistant","timestamp":"\#(stamp)","message":{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"\#(tool)","input":{}}]}}"#
-    }
-
     func testParsesLock() {
         let data = Data(#"{"sessionId":"s-1","pid":36008,"acquiredAt":1796468395356}"#.utf8)
         XCTAssertEqual(ComputerUseLock.parse(data), lock)
@@ -23,19 +19,6 @@ final class ComputerUseTests: XCTestCase {
         XCTAssertEqual(ComputerUseLock.lockPath(home: "/h", environment: ["LEFTOPEN_COMPUTER_USE_LOCK": "/tmp/x.lock"]), "/tmp/x.lock")
     }
 
-    func testFindsLatestScreenActionAndSkipsCutLine() {
-        let jsonl = [
-            #"ial":"cut off by the tail read","name":"mcp__computer-use__screenshot"}"#,
-            line("2026-12-05T10:59:00.000Z", tool: "mcp__computer-use__screenshot"),
-            line("2026-12-05T11:00:14.524Z", tool: "mcp__computer-use__computer_batch"),
-            line("2026-12-05T11:05:00.000Z", tool: "Bash"),
-            #"{"type":"user","timestamp":"2026-12-05T11:06:00.000Z","message":{"content":"mentions mcp__computer-use__ in text"}}"#,
-        ].joined(separator: "\n")
-        let last = ComputerUseLock.lastToolUse(inJSONL: Data(jsonl.utf8))
-        XCTAssertEqual(last.map { $0.timeIntervalSince1970 } ?? 0, 1_796_468_414.524, accuracy: 0.01)
-        XCTAssertNil(ComputerUseLock.lastToolUse(inJSONL: Data(line("2026-12-05T11:00:00Z", tool: "Read").utf8)))
-    }
-
     func testActiveOnlyWhenWorkingAndRecent() {
         let used = acquired.addingTimeInterval(30)
         XCTAssertEqual(ComputerUseLock.state(isWorking: true, lastUsedAt: used, now: used.addingTimeInterval(60)), .active)
@@ -45,32 +28,21 @@ final class ComputerUseTests: XCTestCase {
     }
 
     func testHoldNeedsMatchingPidAndSession() {
-        let tail = { Data(self.line("2026-12-05T11:00:14.524Z", tool: "mcp__computer-use__key").utf8) }
+        let used = Date(timeIntervalSince1970: 1_796_468_414.524)
+        var askedFrom: Date?
+        let tail: (Date) -> Date? = { askedFrom = $0; return used }
         let now = acquired.addingTimeInterval(14 * 3600)
-        let hold = ComputerUseLock.hold(lock: lock, pid: 36008, sessionID: "s-1", isWorking: false, transcriptTail: tail, now: now)
+        let hold = ComputerUseLock.hold(lock: lock, pid: 36008, sessionID: "s-1", isWorking: false, lastCall: tail, now: now)
         XCTAssertEqual(hold?.state, .standby)
-        XCTAssertEqual(hold?.lastUsedAt.timeIntervalSince1970 ?? 0, 1_796_468_414.524, accuracy: 0.01)
+        XCTAssertEqual(hold?.lastUsedAt, used)
+        XCTAssertEqual(askedFrom, acquired, "only calls since the lock was taken matter")
         // A reused pid or another session in the same process: stale lock, no badge.
-        XCTAssertNil(ComputerUseLock.hold(lock: lock, pid: 1, sessionID: "s-1", isWorking: true, transcriptTail: tail, now: now))
-        XCTAssertNil(ComputerUseLock.hold(lock: lock, pid: 36008, sessionID: "s-2", isWorking: true, transcriptTail: tail, now: now))
-        // No screen action in the tail: fall back to when the lock was taken.
+        XCTAssertNil(ComputerUseLock.hold(lock: lock, pid: 1, sessionID: "s-1", isWorking: true, lastCall: tail, now: now))
+        XCTAssertNil(ComputerUseLock.hold(lock: lock, pid: 36008, sessionID: "s-2", isWorking: true, lastCall: tail, now: now))
+        // No screen action in the transcript: fall back to when the lock was taken.
         let fresh = ComputerUseLock.hold(lock: lock, pid: 36008, sessionID: "s-1", isWorking: true,
-                                         transcriptTail: { nil }, now: acquired.addingTimeInterval(30))
+                                         lastCall: { _ in nil }, now: acquired.addingTimeInterval(30))
         XCTAssertEqual(fresh, ComputerUseHold(state: .active, acquiredAt: acquired, lastUsedAt: acquired))
-    }
-
-    func testTranscriptTailReadsOnlyTheEnd() throws {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
-        defer { try? FileManager.default.removeItem(atPath: home) }
-        let dir = "\(home)/.claude/projects/-Users-x-site"
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        let filler = String(repeating: "x", count: ComputerUseLock.tailBytes) + "\n"
-        try (filler + line("2026-12-05T11:00:14.524Z", tool: "mcp__computer-use__key") + "\n")
-            .write(toFile: "\(dir)/s-1.jsonl", atomically: true, encoding: .utf8)
-        let tail = try XCTUnwrap(ComputerUseLock.transcriptTail(sessionID: "s-1", home: home))
-        XCTAssertEqual(tail.count, ComputerUseLock.tailBytes)
-        XCTAssertNotNil(ComputerUseLock.lastToolUse(inJSONL: tail))
-        XCTAssertNil(ComputerUseLock.transcriptTail(sessionID: "missing", home: home))
     }
 
     func testSummaryWording() {

@@ -38,6 +38,8 @@ public struct AgentSession: Sendable, Equatable {
     public let status: String?
     /// Set on the one session that holds macOS screen control.
     public var computerUse: ComputerUseHold? = nil
+    /// Set while the session drives a browser, or keeps one it launched open.
+    public var browserUse: BrowserUse? = nil
 
     public init(tool: AgentTool, name: String?, sessionID: String?, status: String?) {
         self.tool = tool
@@ -72,12 +74,21 @@ public final class AgentSessionDetector: @unchecked Sendable {
     private var antigravityLoaded = false
     private lazy var computerUseLock: ComputerUseLock.Lock? = FileManager.default
         .contents(atPath: ComputerUseLock.lockPath(home: home)).flatMap(ComputerUseLock.parse)
+    private let findLaunchedBrowsers: () -> [Int32: LaunchedBrowser]
+    private lazy var launchedBrowsers: [Int32: LaunchedBrowser] = findLaunchedBrowsers()
+    private let scanner: TranscriptScanner
+    private let now: () -> Date
 
     /// `openFiles` lists a process's open file paths (only asked for Codex, whose session id may
     /// live only in the rollout file it writes).
-    public init(home: String = NSHomeDirectory(), openFiles: @escaping (Int32) -> [String] = AgentSessionDetector.lsofOpenFiles) {
+    public init(home: String = NSHomeDirectory(), openFiles: @escaping (Int32) -> [String] = AgentSessionDetector.lsofOpenFiles,
+                launchedBrowsers: @escaping () -> [Int32: LaunchedBrowser] = { LaunchedBrowser.byAncestor(probe: .live) },
+                scanner: TranscriptScanner = .shared, now: @escaping () -> Date = Date.init) {
         self.home = home
         self.openFiles = openFiles
+        self.findLaunchedBrowsers = launchedBrowsers
+        self.scanner = scanner
+        self.now = now
     }
 
     public func detect(_ process: ProcessFact) -> AgentSession? {
@@ -124,10 +135,25 @@ public final class AgentSessionDetector: @unchecked Sendable {
         let name = (json["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         var session = AgentSession(tool: .claude, name: name?.isEmpty == false ? name : nil,
                                    sessionID: json["sessionId"] as? String, status: json["status"] as? String)
-        if let lock = computerUseLock, let id = session.sessionID {
-            session.computerUse = ComputerUseLock.hold(lock: lock, pid: process.pid, sessionID: id,
-                isWorking: session.isWorking, transcriptTail: { [home] in ComputerUseLock.transcriptTail(sessionID: id, home: home) })
+        guard let id = session.sessionID else { return session }
+        // One transcript read serves both, going back only as far as each tool still matters: to the
+        // lock for screen control, far enough to date an open browser, else the recent-use window.
+        let now = now()
+        let launched = launchedBrowsers[process.pid]
+        var horizons: [ControlTool: Date] = [:]
+        for tool in [ControlTool.chromeExtension, .playwright, .chromeDevTools] {
+            horizons[tool] = now.addingTimeInterval(-BrowserUseRules.recentWindow)
         }
+        if let launched { horizons[launched.tool.controlTool] = now.addingTimeInterval(-BrowserUseRules.openLookback) }
+        let holdsScreen = computerUseLock.map { $0.pid == process.pid && $0.sessionID == id } ?? false
+        if holdsScreen, let lock = computerUseLock { horizons[.computerUse] = lock.acquiredAt }
+        let transcript = TranscriptScanner.transcriptPath(sessionID: id, home: home)
+        let calls = transcript.map { scanner.latestCalls(path: $0, horizons: horizons) } ?? [:]
+        if holdsScreen, let lock = computerUseLock {
+            session.computerUse = ComputerUseLock.hold(lock: lock, pid: process.pid, sessionID: id,
+                isWorking: session.isWorking, lastCall: { _ in calls[.computerUse] }, now: now)
+        }
+        session.browserUse = BrowserUseRules.use(isWorking: session.isWorking, calls: calls, launched: launched, now: now)
         return session
     }
 

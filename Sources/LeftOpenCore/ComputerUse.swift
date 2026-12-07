@@ -12,7 +12,7 @@ public struct ComputerUseHold: Sendable, Equatable {
 
     public let state: State
     public let acquiredAt: Date
-    /// The last screen action, or `acquiredAt` when none is found in the transcript's tail.
+    /// The last screen action, or `acquiredAt` when none is found in the transcript.
     public let lastUsedAt: Date
 
     public init(state: State, acquiredAt: Date, lastUsedAt: Date) {
@@ -32,9 +32,6 @@ public enum ComputerUseLock {
 
     /// A screen action this recent, while the session is working, counts as active.
     public static let activeWindow: TimeInterval = 120
-    /// Only the end of the transcript is read on each scan.
-    static let tailBytes = 256 * 1024
-    static let toolPrefix = "mcp__computer-use__"
 
     /// `LEFTOPEN_COMPUTER_USE_LOCK` points at another lock file, for tests and snapshots.
     public static func lockPath(home: String = NSHomeDirectory(),
@@ -52,56 +49,19 @@ public enum ComputerUseLock {
         return Lock(sessionID: id, pid: pid, acquiredAt: Date(timeIntervalSince1970: acquired / 1000))
     }
 
-    /// The latest computer-use tool call in a chunk of JSONL. The first line may be cut off by the
-    /// tail read and is skipped when it doesn't parse.
-    public static func lastToolUse(inJSONL data: Data) -> Date? {
-        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else { return nil }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
-        var latest: Date?
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) where line.contains(toolPrefix) {
-            guard let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let stamp = json["timestamp"] as? String,
-                  let date = iso.date(from: stamp) ?? isoPlain.date(from: stamp),
-                  let message = json["message"] as? [String: Any],
-                  let content = message["content"] as? [[String: Any]],
-                  content.contains(where: { ($0["type"] as? String) == "tool_use"
-                      && (($0["name"] as? String)?.hasPrefix(toolPrefix) ?? false) })
-            else { continue }
-            if latest.map({ date > $0 }) ?? true { latest = date }
-        }
-        return latest
-    }
-
     public static func state(isWorking: Bool?, lastUsedAt: Date, now: Date) -> ComputerUseHold.State {
         isWorking == true && now.timeIntervalSince(lastUsedAt) <= activeWindow ? .active : .standby
     }
 
     /// The hold for one session, if the lock names this pid and session. The lock is stale when its
-    /// pid isn't this session's, so a reused pid or ended session never shows a badge.
+    /// pid isn't this session's, so a reused pid or ended session never shows a badge. `lastCall` gives
+    /// the latest screen action at or after the given date.
     public static func hold(lock: Lock, pid: Int32, sessionID: String?, isWorking: Bool?,
-                            transcriptTail: () -> Data?, now: Date = Date()) -> ComputerUseHold? {
+                            lastCall: (Date) -> Date?, now: Date = Date()) -> ComputerUseHold? {
         guard lock.pid == pid, let sessionID, sessionID == lock.sessionID else { return nil }
-        let last = transcriptTail().flatMap(lastToolUse(inJSONL:)).map { max($0, lock.acquiredAt) } ?? lock.acquiredAt
+        let last = lastCall(lock.acquiredAt).map { max($0, lock.acquiredAt) } ?? lock.acquiredAt
         return ComputerUseHold(state: state(isWorking: isWorking, lastUsedAt: last, now: now),
                                acquiredAt: lock.acquiredAt, lastUsedAt: last)
-    }
-
-    /// The last `tailBytes` of the session's transcript, found under any project folder.
-    public static func transcriptTail(sessionID: String, home: String = NSHomeDirectory()) -> Data? {
-        guard !sessionID.contains("/") else { return nil }
-        let projects = "\(home)/.claude/projects"
-        guard let dirs = try? FileManager.default.contentsOfDirectory(atPath: projects) else { return nil }
-        for dir in dirs {
-            let path = "\(projects)/\(dir)/\(sessionID).jsonl"
-            guard let handle = FileHandle(forReadingAtPath: path) else { continue }
-            defer { try? handle.close() }
-            let size = (try? handle.seekToEnd()) ?? 0
-            try? handle.seek(toOffset: size > UInt64(tailBytes) ? size - UInt64(tailBytes) : 0)
-            return try? handle.readToEnd()
-        }
-        return nil
     }
 }
 
