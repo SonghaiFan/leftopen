@@ -153,7 +153,7 @@ struct MenuPanel: View {
     private var path: [Page] {
         var pages: [Page] = [.list]
         if model.selectedActivityID != nil { pages.append(.port) }
-        if model.pendingPlan != nil || model.pendingBatchPlans != nil { pages.append(.review) }
+        if model.pendingPlan != nil || model.pendingBatchPlans != nil || model.pendingAgentAction != nil { pages.append(.review) }
         return pages
     }
 
@@ -166,7 +166,9 @@ struct MenuPanel: View {
     private var panelBackground: Color { AppAppearance.surface }
 
     private func goBack() {
-        if model.pendingBatchPlans != nil {
+        if model.pendingAgentAction != nil {
+            model.pendingAgentAction = nil
+        } else if model.pendingBatchPlans != nil {
             model.pendingBatchPlans = nil
         } else if model.pendingPlan != nil {
             model.pendingPlan = nil
@@ -246,6 +248,28 @@ struct MenuPanel: View {
         Task { await model.previewClose(activity) }
     }
 
+    /// Only a browser the session's own tool launched can be closed; the extension drives the user's Chrome.
+    static func canCloseBrowser(_ use: BrowserUse?) -> Bool {
+        guard let use else { return false }
+        return use.browserPID != nil && use.tool != .chromeExtension
+    }
+
+    private func closeBrowserAction(for activity: Activity) -> (() -> Void)? {
+        Self.canCloseBrowser(activity.agentSession?.browserUse) ? { closeBrowser(activity) } : nil
+    }
+
+    private func releaseAction(for activity: Activity) -> (() -> Void)? {
+        activity.agentSession?.computerUse != nil ? { releaseComputerUse(activity) } : nil
+    }
+
+    private func closeBrowser(_ activity: Activity) {
+        Task { await model.previewCloseBrowser(activity) }
+    }
+
+    private func releaseComputerUse(_ activity: Activity) {
+        Task { await model.previewReleaseComputerUse(activity) }
+    }
+
     private func closeNow(_ activity: Activity) {
         Task { await model.closeNow(activity) }
     }
@@ -298,7 +322,9 @@ struct MenuPanel: View {
         case .port:
             if let activity = selectedActivity { portPage(activity) } else { vanishedPage }
         case .review:
-            if let plans = model.pendingBatchPlans {
+            if let action = model.pendingAgentAction {
+                agentReviewPage(action)
+            } else if let plans = model.pendingBatchPlans {
                 batchReviewPage(plans)
             } else if let plan = model.pendingPlan {
                 reviewPage(plan)
@@ -713,7 +739,9 @@ struct MenuPanel: View {
                         alignIdentityWithPorts: expanded,
                         disclosure: expanded,
                         onSelect: { toggle(group) },
-                        onClose: nil
+                        onClose: nil,
+                        onCloseBrowser: closeBrowserAction(for: group.primary),
+                        onReleaseComputerUse: releaseAction(for: group.primary)
                     )
                     .contextMenu { contextMenu(for: group.activities) }
 
@@ -741,7 +769,9 @@ struct MenuPanel: View {
                     closeFailed: model.awaitsForceClose(activity),
                     onSelect: { showDetails(activity) },
                     onFixedAddress: fixedAddressAction(for: activity),
-                    onClose: closeTarget.map { target in { closeNow(target) } }
+                    onClose: closeTarget.map { target in { closeNow(target) } },
+                    onCloseBrowser: closeBrowserAction(for: activity),
+                    onReleaseComputerUse: releaseAction(for: activity)
                 )
                 .contextMenu { contextMenu(for: group.activities) }
             }
@@ -928,10 +958,18 @@ struct MenuPanel: View {
                             infoRow(L("Status", "状态"), status)
                         }
                         if let hold = agent.computerUse {
-                            infoRow(L("Computer use", "电脑操控"), hold.summary())
+                            infoRow(L("Computer use", "电脑操控"), hold.summary(),
+                                    action: (L("Release…", "释放…"),
+                                             L("End this session to release computer use", "结束此会话以释放电脑操控"),
+                                             { releaseComputerUse(activity) }))
                         }
                         if let browser = agent.browserUse {
-                            infoRow(L("Browser use", "浏览器操控"), browser.summary())
+                            infoRow(L("Browser use", "浏览器操控"), browser.summary(),
+                                    action: Self.canCloseBrowser(browser)
+                                        ? (L("Close…", "关闭…"),
+                                           L("Close the browser this session opened", "关闭此会话打开的浏览器"),
+                                           { closeBrowser(activity) })
+                                        : nil)
                         }
                         if let id = agent.sessionID {
                             infoRow(L("Session ID", "会话 ID"), id)
@@ -1066,6 +1104,50 @@ struct MenuPanel: View {
         }
     }
 
+    private func agentReviewPage(_ action: AgentAction) -> some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch action {
+                    case .closeBrowser(let plan, let title):
+                        Text(L("Close the browser this session opened?", "关闭此会话打开的浏览器？"))
+                            .font(.title3.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L("The session keeps running and can open a new one. LeftOpen sends SIGTERM to the browser only, and SIGKILL if it hasn't closed after a few seconds.",
+                               "会话会继续运行，之后可以再打开新的浏览器。LeftOpen 只向该浏览器发送 SIGTERM，几秒后仍未关闭才发送 SIGKILL。"))
+                            .font(AppAppearance.body)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Divider()
+                        infoRow(L("Session", "会话"), title)
+                        infoRow(L("Browser", "浏览器"), "\(plan.tool.displayName) · PID \(String(plan.browserPID))")
+                        infoRow(L("Executable", "可执行文件"), compactPath(plan.executablePath))
+                    case .releaseComputerUse(let plan, let title):
+                        Text(L("End \(title) to release computer use?", "结束 \(title) 以释放电脑操控？"))
+                            .font(.title3.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L("A session holds computer use until it ends, so this ends the session, like pressing Ctrl-C twice in its terminal. Its conversation is saved and can be resumed.",
+                               "会话会一直占用电脑操控直到结束，因此这会结束该会话（相当于在其终端按两次 Ctrl-C）。对话会被保存，之后可以恢复。"))
+                            .font(AppAppearance.body)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Divider()
+                        infoRow(L("Session", "会话"), title)
+                        infoRow(L("Session ID", "会话 ID"), plan.sessionID)
+                        infoRow("PID", String(plan.sessionPID))
+                    }
+                }
+                .padding(14)
+            }
+            switch action {
+            case .closeBrowser:
+                confirmBar(L("Close Browser", "关闭浏览器")) { Task { await model.confirmAgentAction() } }
+            case .releaseComputerUse:
+                confirmBar(L("End Session", "结束会话")) { Task { await model.confirmAgentAction() } }
+            }
+        }
+    }
+
     private func batchReviewPage(_ plans: [ClosePlan]) -> some View {
         VStack(spacing: 0) {
             ScrollView {
@@ -1139,6 +1221,30 @@ struct MenuPanel: View {
         case "none": L("None", "无")
         default: confidence
         }
+    }
+
+    /// A detail row with a small destructive action at its end (Close… / Release…).
+    private func infoRow(_ title: String, _ value: String,
+                         action: (label: String, help: String, run: () -> Void)?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title)
+                .foregroundStyle(.secondary)
+                .frame(width: 80, alignment: .leading)
+            Text(value)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let action {
+                Button(action: action.run) {
+                    Text(action.label).foregroundStyle(Color(nsColor: .systemRed))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isPreparingClose || model.isClosing)
+                .help(action.help)
+                .accessibilityLabel(action.help)
+            }
+        }
+        .font(.system(size: 12))
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {
@@ -1215,6 +1321,15 @@ struct MenuPanel: View {
             }
         }
         Button(L("Copy PID", "复制 PID")) { copy(String(primary.process.pid)) }
+        if Self.canCloseBrowser(primary.agentSession?.browserUse) || primary.agentSession?.computerUse != nil {
+            Divider()
+            if Self.canCloseBrowser(primary.agentSession?.browserUse) {
+                Button(L("Close Browser…", "关闭浏览器…")) { closeBrowser(primary) }
+            }
+            if primary.agentSession?.computerUse != nil {
+                Button(L("Release Computer Use…", "释放电脑操控…")) { releaseComputerUse(primary) }
+            }
+        }
         if let folder = revealTarget(for: primary) {
             Divider()
             Button(L("Reveal in Finder", "在访达中显示")) { reveal(folder) }
@@ -1456,6 +1571,10 @@ private struct PortRow: View {
     var onSelect: (() -> Void)?
     var onFixedAddress: (() -> Void)?
     var onClose: (() -> Void)?
+    /// Reviews closing the browser this session's browser tool launched.
+    var onCloseBrowser: (() -> Void)?
+    /// Reviews ending this session so it lets go of computer use.
+    var onReleaseComputerUse: (() -> Void)?
 
     @StateObject private var swipe = SwipeTracker()
     @Environment(\.isEnabled) private var isEnabled
@@ -1518,6 +1637,12 @@ private struct PortRow: View {
                 if let browserUse, BrowserFocuser.canFocus(browserUse) {
                     Button(L("Show Browser", "显示浏览器")) { BrowserFocuser.focus(browserUse) }
                 }
+                if let onCloseBrowser {
+                    Button(L("Close Browser", "关闭浏览器"), action: onCloseBrowser)
+                }
+                if let onReleaseComputerUse {
+                    Button(L("Release Computer Use", "释放电脑操控"), action: onReleaseComputerUse)
+                }
                 if let onFixedAddress {
                     Button(fixedName == nil ? L("Fixed address", "固定地址") : L("Unlink", "停用地址"), action: onFixedAddress)
                 }
@@ -1574,11 +1699,12 @@ private struct PortRow: View {
                         .lineLimit(1)
                         .layoutPriority(1)
                     if let computerUse {
-                        ComputerUseBadge(hold: computerUse)
+                        ComputerUseBadge(hold: computerUse, onRelease: onReleaseComputerUse)
                     }
                     if let browserUse {
                         BrowserUseBadge(use: browserUse,
-                                        onShow: BrowserFocuser.canFocus(browserUse) ? { BrowserFocuser.focus(browserUse) } : nil)
+                                        onShow: BrowserFocuser.canFocus(browserUse) ? { BrowserFocuser.focus(browserUse) } : nil,
+                                        onClose: onCloseBrowser)
                     }
                 }
                 if let subtitle {
@@ -2093,6 +2219,7 @@ struct ProjectShortcutGrid<Content: View>: View {
 private struct BrowserUseBadge: View {
     let use: BrowserUse
     var onShow: (() -> Void)?
+    var onClose: (() -> Void)?
 
     private var detail: String { L("Browser use", "浏览器操控") + " · " + use.summary() }
 
@@ -2108,12 +2235,20 @@ private struct BrowserUseBadge: View {
                 .padding(.horizontal, -4)
                 .help(detail + "\n" + L("Click to show the browser", "点按以显示浏览器"))
                 .accessibilityLabel(L("Show Browser", "显示浏览器") + ", " + detail)
+                .contextMenu { menu }
         } else {
             capsule
                 .help(detail)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(detail)
+                .contextMenu { menu }
         }
+    }
+
+    @ViewBuilder
+    private var menu: some View {
+        if let onShow { Button(L("Show Browser", "显示浏览器"), action: onShow) }
+        if let onClose { Button(L("Close Browser…", "关闭浏览器…"), action: onClose) }
     }
 
     private var capsule: some View {
@@ -2135,6 +2270,7 @@ private struct BrowserUseBadge: View {
 /// A screen-control icon and "Active"/"Standby" beside the title of the session that holds screen control.
 private struct ComputerUseBadge: View {
     let hold: ComputerUseHold
+    var onRelease: (() -> Void)?
 
     var body: some View {
         let active = hold.state == .active
@@ -2152,6 +2288,9 @@ private struct ComputerUseBadge: View {
         .help(L("Computer use", "电脑操控") + " · " + hold.summary())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(L("Computer use", "电脑操控") + ", " + hold.summary())
+        .contextMenu {
+            if let onRelease { Button(L("Release Computer Use…", "释放电脑操控…"), action: onRelease) }
+        }
     }
 }
 

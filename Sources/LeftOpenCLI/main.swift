@@ -191,6 +191,104 @@ func runClose(port: Int, targetPID: Int32?, dryRun: Bool, autoConfirm: Bool, act
     }
 }
 
+/// The AI session listening on `port`, or exits with a clear message.
+func agentActivity(port: Int, activities: [Activity]) -> Activity {
+    let matches = activities.filter { $0.listener.port == port }
+    guard !matches.isEmpty else {
+        print("\(yellow("NOT LISTENING")) Nothing is listening on port \(port).")
+        exit(1)
+    }
+    guard let activity = matches.first(where: { $0.agentSession != nil }) else {
+        print("\(red("ERROR")) Port \(port) doesn't belong to an AI session.")
+        exit(1)
+    }
+    return activity
+}
+
+func confirmed(_ question: String, autoConfirm: Bool) -> Bool {
+    if autoConfirm { return true }
+    if isatty(STDIN_FILENO) == 0 {
+        print("An interactive terminal is required; use --yes to confirm non-interactively.")
+        exit(1)
+    }
+    print("\n\(question) [y/N] ", terminator: "")
+    fflush(stdout)
+    guard let line = readLine(), ["y", "yes"].contains(line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+        print("Cancelled.")
+        return false
+    }
+    return true
+}
+
+func runCloseBrowser(port: Int, dryRun: Bool, autoConfirm: Bool, activities: [Activity]) {
+    let activity = agentActivity(port: port, activities: activities)
+    let session = activity.agentSession!
+    let title = session.title(cwd: activity.process.cwd)
+    guard let use = session.browserUse else {
+        print("\(yellow("NO BROWSER")) \(title) isn't using a browser.")
+        exit(1)
+    }
+    guard let browserPID = use.browserPID else {
+        print(use.tool == .chromeExtension
+              ? "\(yellow("NOT CLOSABLE")) \(title) uses the Chrome extension in your own Chrome; LeftOpen won't close your browser."
+              : "\(yellow("NO BROWSER OPEN")) \(title) has no browser of its own open.")
+        exit(1)
+    }
+    do {
+        let plan = try AgentControl.planCloseBrowser(sessionPID: activity.process.pid, browserPID: browserPID, probe: .live)
+        print("\n\(bold("CLOSE BROWSER"))")
+        print("Session:    \(title) (PID \(plan.sessionPID))")
+        print("Browser:    \(plan.tool.displayName) · PID \(plan.browserPID)")
+        print("Executable: \(compactPath(plan.executablePath))")
+        print(dim("The session keeps running and can open a new browser."))
+        if dryRun {
+            print(dim("\nDry run mode: no signal sent.\n"))
+            return
+        }
+        guard confirmed("Close the browser \(title) opened?", autoConfirm: autoConfirm) else { return }
+        print("Sending SIGTERM to PID \(plan.browserPID)…")
+        switch try AgentControl.closeBrowser(plan, probe: .live) {
+        case .ended, .gone: print("\(green("SUCCESS")) The browser closed.")
+        case .endedAfterEscalation: print("\(green("SUCCESS")) The browser closed after SIGKILL.")
+        case .stillRunning: print("\(yellow("WARNING")) PID \(plan.browserPID) is still running.")
+        }
+    } catch {
+        print("\(red("REFUSED")) \(error.localizedDescription)")
+        exit(1)
+    }
+}
+
+func runReleaseComputerUse(port: Int, dryRun: Bool, autoConfirm: Bool, activities: [Activity]) {
+    let activity = agentActivity(port: port, activities: activities)
+    let session = activity.agentSession!
+    let title = session.title(cwd: activity.process.cwd)
+    guard session.computerUse != nil else {
+        print("\(yellow("NOT HOLDING")) \(title) doesn't hold computer use.")
+        exit(1)
+    }
+    do {
+        let plan = try AgentControl.planReleaseComputerUse(sessionPID: activity.process.pid, probe: .live)
+        print("\n\(bold("RELEASE COMPUTER USE"))")
+        print("Session:    \(plan.sessionName ?? title) (PID \(plan.sessionPID))")
+        print("Session ID: \(plan.sessionID)")
+        print(yellow("This ends the session (like pressing Ctrl-C twice). Its conversation is saved and can be resumed."))
+        if dryRun {
+            print(dim("\nDry run mode: no signal sent.\n"))
+            return
+        }
+        guard confirmed("End \(plan.sessionName ?? title) to release computer use?", autoConfirm: autoConfirm) else { return }
+        print("Sending SIGINT to PID \(plan.sessionPID)…")
+        switch try AgentControl.releaseComputerUse(plan, probe: .live) {
+        case .ended, .gone: print("\(green("SUCCESS")) The session ended and computer use is free.")
+        case .endedAfterEscalation: print("\(green("SUCCESS")) The session ended after SIGTERM; computer use is free.")
+        case .stillRunning: print("\(yellow("WARNING")) PID \(plan.sessionPID) is still running.")
+        }
+    } catch {
+        print("\(red("REFUSED")) \(error.localizedDescription)")
+        exit(1)
+    }
+}
+
 func runOpen(port: Int, activities: [Activity]) {
     let urlString = "http://localhost:\(port)"
     let isListening = activities.contains { $0.listener.port == port }
@@ -323,6 +421,8 @@ Usage:
   leftopen open <port>          Open http://localhost:<port> in default browser
   leftopen close <port>         Gracefully close the process listening on a port
   leftopen close --all-projects Gracefully close all dev project servers
+  leftopen close-browser <port>         Close the browser an AI session's Playwright/DevTools tool opened
+  leftopen release-computer-use <port>  End the AI session holding computer use (conversation is saved)
   leftopen url [name|port|path]  Get verified project addresses (also supports --json)
   leftopen --json               Print machine-readable output
 
@@ -420,6 +520,21 @@ if nonFlagArgs[0] == "close" {
         targetPID = Int32(args[pidIdx + 1])
     }
     runClose(port: port, targetPID: targetPID, dryRun: dryRun, autoConfirm: autoConfirm, activities: snapshot.activities)
+    exit(0)
+}
+
+if nonFlagArgs[0] == "close-browser" || nonFlagArgs[0] == "release-computer-use" {
+    guard nonFlagArgs.count >= 2, let port = Int(nonFlagArgs[1]), port >= 1, port <= 65535 else {
+        print("\(red("ERROR")) Invalid or missing port. Usage: leftopen \(nonFlagArgs[0]) <port> [--dry-run] [--yes]")
+        exit(1)
+    }
+    let dryRun = args.contains("--dry-run")
+    let autoConfirm = args.contains("--yes") || args.contains("-y")
+    if nonFlagArgs[0] == "close-browser" {
+        runCloseBrowser(port: port, dryRun: dryRun, autoConfirm: autoConfirm, activities: snapshot.activities)
+    } else {
+        runReleaseComputerUse(port: port, dryRun: dryRun, autoConfirm: autoConfirm, activities: snapshot.activities)
+    }
     exit(0)
 }
 
