@@ -82,7 +82,10 @@ public final class AgentSessionDetector: @unchecked Sendable {
     /// `openFiles` lists a process's open file paths (only asked for Codex, whose session id may
     /// live only in the rollout file it writes).
     public init(home: String = NSHomeDirectory(), openFiles: @escaping (Int32) -> [String] = AgentSessionDetector.lsofOpenFiles,
-                launchedBrowsers: @escaping () -> [Int32: LaunchedBrowser] = { LaunchedBrowser.byAncestor(probe: .live) },
+                launchedBrowsers: @escaping () -> [Int32: LaunchedBrowser] = {
+                    let counts = BrowserWindows.counts(BrowserWindows.live())
+                    return LaunchedBrowser.byAncestor(probe: .live, windows: { counts[$0] ?? 0 })
+                },
                 scanner: TranscriptScanner = .shared, now: @escaping () -> Date = Date.init) {
         self.home = home
         self.openFiles = openFiles

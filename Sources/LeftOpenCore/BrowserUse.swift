@@ -5,8 +5,10 @@ public struct BrowserUse: Sendable, Equatable {
     public enum State: String, Sendable {
         /// The session is working and used the browser within the last couple of minutes.
         case active
-        /// A browser the session launched is still open while the session isn't using it.
+        /// A browser the session launched is still open, with a window, while the session isn't using it.
         case open
+        /// A browser the session launched is still running but has no window left to show.
+        case noWindow
         /// Used within the last half hour, with no browser of its own left open.
         case recent
     }
@@ -40,12 +42,15 @@ public struct BrowserUse: Sendable, Equatable {
     public let lastUsedAt: Date?
     /// The browser process the session launched, while it's still running.
     public let browserPID: Int32?
+    /// Real windows of the launched browser when last scanned; nil when there is no launched browser.
+    public let windows: Int?
 
-    public init(state: State, tool: Tool, lastUsedAt: Date?, browserPID: Int32?) {
+    public init(state: State, tool: Tool, lastUsedAt: Date?, browserPID: Int32?, windows: Int? = nil) {
         self.state = state
         self.tool = tool
         self.lastUsedAt = lastUsedAt
         self.browserPID = browserPID
+        self.windows = windows
     }
 }
 
@@ -66,11 +71,15 @@ public enum BrowserUseRules {
                            launched: LaunchedBrowser?, now: Date) -> BrowserUse? {
         let latest = browserCalls(calls).first
         if let latest, isWorking == true, now.timeIntervalSince(latest.date) <= activeWindow {
-            return BrowserUse(state: .active, tool: latest.tool, lastUsedAt: latest.date, browserPID: launched?.pid)
+            return BrowserUse(state: .active, tool: latest.tool, lastUsedAt: latest.date, browserPID: launched?.pid,
+                              windows: launched?.windows)
         }
         if let launched {
             let last = calls[launched.tool.controlTool] ?? latest?.date
-            return BrowserUse(state: .open, tool: launched.tool, lastUsedAt: last, browserPID: launched.pid)
+            // Unknown window count (no window server) keeps the old behaviour: assume it's open.
+            let state: BrowserUse.State = launched.windows == 0 ? .noWindow : .open
+            return BrowserUse(state: state, tool: launched.tool, lastUsedAt: last, browserPID: launched.pid,
+                              windows: launched.windows)
         }
         if let latest, now.timeIntervalSince(latest.date) <= recentWindow {
             return BrowserUse(state: .recent, tool: latest.tool, lastUsedAt: latest.date, browserPID: nil)
@@ -96,10 +105,13 @@ extension BrowserUse.Tool {
 public struct LaunchedBrowser: Sendable, Equatable {
     public let pid: Int32
     public let tool: BrowserUse.Tool
+    /// Its real windows when found; nil when they couldn't be counted.
+    public let windows: Int?
 
-    public init(pid: Int32, tool: BrowserUse.Tool) {
+    public init(pid: Int32, tool: BrowserUse.Tool, windows: Int? = nil) {
         self.pid = pid
         self.tool = tool
+        self.windows = windows
     }
 
     static let maxSteps = 24
@@ -121,7 +133,9 @@ public struct LaunchedBrowser: Sendable, Equatable {
     }
 
     /// Every launched browser, keyed by each of its ancestors (so a session finds its own by pid).
-    public static func byAncestor(probe: SessionHostProbe) -> [Int32: LaunchedBrowser] {
+    /// `windows` gives each browser's real window count (nil when unknown).
+    public static func byAncestor(probe: SessionHostProbe,
+                                  windows: (Int32) -> Int? = { _ in nil }) -> [Int32: LaunchedBrowser] {
         var result: [Int32: LaunchedBrowser] = [:]
         for pid in probe.allPIDs() {
             guard let path = probe.executablePath(pid), isBrowserMain(path) else { continue }
@@ -136,7 +150,7 @@ public struct LaunchedBrowser: Sendable, Equatable {
             }
             guard let tool else { continue }
             for ancestor in ancestors where result[ancestor] == nil {
-                result[ancestor] = LaunchedBrowser(pid: pid, tool: tool)
+                result[ancestor] = LaunchedBrowser(pid: pid, tool: tool, windows: windows(pid))
             }
         }
         return result
@@ -148,13 +162,19 @@ extension BrowserUse {
         switch state {
         case .active: L("Active", "使用中")
         case .open: L("Open", "已打开")
+        case .noWindow: L("No window", "无窗口")
         case .recent: L("Recent", "最近")
         }
     }
 
+    /// The longer wording for tooltips and the session page.
+    public var stateDetail: String {
+        state == .noWindow ? L("Running, no windows", "运行中，无窗口") : stateLabel
+    }
+
     /// "Playwright · Open · last used 18:05 (2h ago)".
     public func summary(now: Date = Date()) -> String {
-        var parts = [tool.displayName, stateLabel]
+        var parts = [tool.displayName, stateDetail]
         if let lastUsedAt {
             let time = lastUsedAt.formatted(date: Calendar.current.isDate(lastUsedAt, inSameDayAs: now) ? .omitted : .abbreviated,
                                             time: .shortened)

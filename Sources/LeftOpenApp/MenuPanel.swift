@@ -23,6 +23,8 @@ struct MenuPanel: View {
     /// Where each AI session's terminal is, looked up when its page opens.
     @State private var sessionHosts: [String: SessionHost] = [:]
     @State private var sessionOpenNotes: [String: String] = [:]
+    /// Why Show Browser couldn't show anything, per session page; cleared on the next successful show.
+    @State private var browserNotes: [String: BrowserNote] = [:]
     @AppStorage("leftopen.portlessStateDirectory") private var portlessDirectory = "~/.portless"
     /// Sections the user folded or unfolded; the rest follow `defaultExpanded(_:)`.
     @State private var sectionExpansion: [PortCategory: Bool] = [:]
@@ -264,6 +266,32 @@ struct MenuPanel: View {
 
     private func closeBrowser(_ activity: Activity) {
         Task { await model.previewCloseBrowser(activity) }
+    }
+
+    /// Shows the session's browser, or opens its page with a note saying why there's nothing to show.
+    private func showBrowser(_ activity: Activity) {
+        guard let use = activity.agentSession?.browserUse else { return }
+        let note: BrowserNote?
+        switch BrowserFocuser.show(use) {
+        case .focus:
+            note = nil
+        case .noWindows(_, let canClose):
+            note = BrowserNote(message: use.browserPID != nil
+                                   ? L("This browser is running with no windows open.", "此浏览器正在运行，但没有打开的窗口。")
+                                   : L("Chrome is running with no windows open.", "Chrome 正在运行，但没有打开的窗口。"),
+                               canClose: canClose)
+        case .closed:
+            note = BrowserNote(message: L("The browser has closed.", "浏览器已关闭。"), canClose: false)
+            Task { await model.refresh() }
+        case .unavailable:
+            note = BrowserNote(message: L("There's no browser to show.", "没有可显示的浏览器。"), canClose: false)
+        }
+        browserNotes[activity.id] = note
+        if note != nil, model.selectedActivityID != activity.id { showDetails(activity) }
+    }
+
+    private func showBrowserAction(for activity: Activity) -> (() -> Void)? {
+        BrowserFocuser.canShow(activity.agentSession?.browserUse) ? { showBrowser(activity) } : nil
     }
 
     private func releaseComputerUse(_ activity: Activity) {
@@ -733,6 +761,7 @@ struct MenuPanel: View {
                         subtitle: group.subtitle,
                         computerUse: group.primary.agentSession?.computerUse,
                         browserUse: group.primary.agentSession?.browserUse,
+                        onShowBrowser: showBrowserAction(for: group.primary),
                         isLAN: group.scope == .lan,
                         closeFailed: model.awaitsForceClose(group.primary),
                         allowsSwipe: false,
@@ -763,6 +792,7 @@ struct MenuPanel: View {
                     subtitle: fixed.binding(for: activity).map { "\($0.name).localhost" } ?? group.subtitle,
                     computerUse: activity.agentSession?.computerUse,
                     browserUse: activity.agentSession?.browserUse,
+                    onShowBrowser: showBrowserAction(for: activity),
                     fixedName: fixed.binding(for: activity)?.name,
                     trailing: activity.process.compactUptime,
                     isLAN: activity.scope == .lan,
@@ -851,7 +881,7 @@ struct MenuPanel: View {
                     ScopeLabel(scope: activity.scope)
                 }
 
-                let showsBrowserButton = BrowserFocuser.canFocus(agent?.browserUse)
+                let showsBrowserButton = BrowserFocuser.canShow(agent?.browserUse)
                 if webURL != nil || folder != nil || protection == nil || host?.buttonName != nil {
                     HStack(spacing: 6) {
                         if let host, let name = host.buttonName {
@@ -870,7 +900,7 @@ struct MenuPanel: View {
                         }
                         if showsBrowserButton, let browser = agent?.browserUse {
                             Button {
-                                BrowserFocuser.focus(browser)
+                                showBrowser(activity)
                             } label: {
                                 Label(L("Browser", "浏览器"), systemImage: "globe")
                             }
@@ -927,6 +957,29 @@ struct MenuPanel: View {
                         .font(AppAppearance.secondary)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let note = browserNotes[activity.id] {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text(note.message)
+                            .font(AppAppearance.secondary)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if note.canClose {
+                            Button(L("Close It…", "关闭它…")) {
+                                browserNotes[activity.id] = nil
+                                closeBrowser(activity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help(L("Close the browser this session opened", "关闭此会话打开的浏览器"))
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
                 }
 
                 if let protection {
@@ -1559,6 +1612,8 @@ private struct PortRow: View {
     var computerUse: ComputerUseHold?
     /// Shown beside the title: the session drives, or keeps open, a browser.
     var browserUse: BrowserUse?
+    /// Shows that browser, or explains why it can't.
+    var onShowBrowser: (() -> Void)?
     var fixedName: String?
     var trailing: String?
     var isLAN = false
@@ -1634,8 +1689,8 @@ private struct PortRow: View {
             .accessibilityAddTraits(onSelect == nil ? [] : .isButton)
             .accessibilityAction { onSelect?() }
             .accessibilityActions {
-                if let browserUse, BrowserFocuser.canFocus(browserUse) {
-                    Button(L("Show Browser", "显示浏览器")) { BrowserFocuser.focus(browserUse) }
+                if let onShowBrowser {
+                    Button(L("Show Browser", "显示浏览器"), action: onShowBrowser)
                 }
                 if let onCloseBrowser {
                     Button(L("Close Browser", "关闭浏览器"), action: onCloseBrowser)
@@ -1703,7 +1758,7 @@ private struct PortRow: View {
                     }
                     if let browserUse {
                         BrowserUseBadge(use: browserUse,
-                                        onShow: BrowserFocuser.canFocus(browserUse) ? { BrowserFocuser.focus(browserUse) } : nil,
+                                        onShow: onShowBrowser,
                                         onClose: onCloseBrowser)
                     }
                 }
@@ -2223,6 +2278,12 @@ private struct BrowserUseBadge: View {
 
     private var detail: String { L("Browser use", "浏览器操控") + " · " + use.summary() }
 
+    private var clickHint: String {
+        use.state == .noWindow
+            ? L("No window to show. Click for details.", "没有可显示的窗口。点按查看详情。")
+            : L("Click to show the browser", "点按以显示浏览器")
+    }
+
     var body: some View {
         if let onShow {
             Button(action: onShow) { capsule }
@@ -2233,7 +2294,7 @@ private struct BrowserUseBadge: View {
                 .contentShape(Rectangle())
                 .padding(.vertical, -12)
                 .padding(.horizontal, -4)
-                .help(detail + "\n" + L("Click to show the browser", "点按以显示浏览器"))
+                .help(detail + "\n" + clickHint)
                 .accessibilityLabel(L("Show Browser", "显示浏览器") + ", " + detail)
                 .contextMenu { menu }
         } else {
@@ -2303,4 +2364,11 @@ private struct AnyLabelStyle: LabelStyle {
     }
 
     func makeBody(configuration: Configuration) -> some View { make(configuration) }
+}
+
+/// Why Show Browser had nothing to bring forward.
+struct BrowserNote: Equatable {
+    let message: String
+    /// Offer to close it: only a browser the session launched.
+    let canClose: Bool
 }

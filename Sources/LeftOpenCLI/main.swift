@@ -345,7 +345,8 @@ func printJSON(snapshot: ScanSnapshot) {
                                     "browserUse": agent.browserUse.map { use -> [String: Any] in
                                         ["state": use.state.rawValue, "tool": use.tool.rawValue,
                                          "lastUsedAt": use.lastUsedAt.map { ISO8601DateFormatter().string(from: $0) } as Any,
-                                         "browserPID": use.browserPID as Any] } as Any,
+                                         "browserPID": use.browserPID as Any,
+                                         "windows": use.windows as Any] } as Any,
                                     "terminal": SessionHostResolver.resolve(pid: a.process.pid, probe: .live)?
                                         .displayName as Any]
         }
