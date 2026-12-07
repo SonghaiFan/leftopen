@@ -70,7 +70,7 @@ public final class AgentSessionDetector: @unchecked Sendable {
     private let home: String
     private let openFiles: (Int32) -> [String]
     private var codexNames: [String: String]?
-    private var antigravityTitles: [String: String] = [:]
+    private var antigravityConversations: [String: AntigravityConversation] = [:]
     private var antigravityLoaded = false
     private lazy var computerUseLock: ComputerUseLock.Lock? = FileManager.default
         .contents(atPath: ComputerUseLock.lockPath(home: home)).flatMap(ComputerUseLock.parse)
@@ -79,8 +79,8 @@ public final class AgentSessionDetector: @unchecked Sendable {
     private let scanner: TranscriptScanner
     private let now: () -> Date
 
-    /// `openFiles` lists a process's open file paths (only asked for Codex, whose session id may
-    /// live only in the rollout file it writes).
+    /// `openFiles` lists a process's open file paths (only asked for Codex and Antigravity, whose
+    /// conversation may be named only by the files it has open).
     public init(home: String = NSHomeDirectory(), openFiles: @escaping (Int32) -> [String] = AgentSessionDetector.lsofOpenFiles,
                 launchedBrowsers: @escaping () -> [Int32: LaunchedBrowser] = {
                     let counts = BrowserWindows.counts(BrowserWindows.live())
@@ -190,6 +190,11 @@ public final class AgentSessionDetector: @unchecked Sendable {
 
     // MARK: Antigravity
 
+    private struct AntigravityConversation {
+        var title: String
+        var parentID: String
+    }
+
     private func antigravitySession(_ process: ProcessFact) -> AgentSession {
         let args = process.arguments ?? ""
         var id: String?
@@ -198,22 +203,51 @@ public final class AgentSessionDetector: @unchecked Sendable {
         } else if let range = args.range(of: "--conversation ") {
             id = String(args[range.upperBound...].prefix { !$0.isWhitespace })
         }
-        let title = id.flatMap { antigravityTitle($0) }
-        return AgentSession(tool: .antigravity, name: title, sessionID: id, status: nil)
+        // A plain `agy` (new or picked from its list) names no conversation, but keeps that
+        // conversation's files open.
+        if id == nil { id = antigravityConversation(openFiles: openFiles(process.pid)) }
+        let title = id.flatMap { loadAntigravityConversations()[$0.lowercased()]?.title }
+        return AgentSession(tool: .antigravity, name: title?.isEmpty == false ? title : nil, sessionID: id, status: nil)
     }
 
-    private func antigravityTitle(_ id: String) -> String? {
+    /// The conversation an `agy` process is in, from the files it holds open: its conversation
+    /// database first, else its working folders. Subagents keep their own folders open too, so
+    /// those resolve to the conversation that started them.
+    func antigravityConversation(openFiles: [String]) -> String? {
+        let conversations = loadAntigravityConversations()
+        func root(_ id: String) -> String {
+            var id = id.lowercased()
+            for _ in 0..<8 {
+                guard let parent = conversations[id]?.parentID.lowercased(), !parent.isEmpty else { break }
+                id = parent
+            }
+            return id
+        }
+        var fromDatabase: [String] = []
+        var fromFolders: [String] = []
+        for path in openFiles where path.contains("/.gemini/antigravity") {
+            let parts = path.split(separator: "/").map(String.init)
+            guard let index = parts.lastIndex(where: { $0 == "conversations" || $0 == "brain" }),
+                  index + 1 < parts.count, let id = Self.uuid(in: parts[index + 1]) else { continue }
+            if parts[index] == "conversations" { fromDatabase.append(root(id)) } else { fromFolders.append(root(id)) }
+        }
+        let candidates = fromDatabase.isEmpty ? fromFolders : fromDatabase
+        return candidates.first { conversations[$0]?.title.isEmpty == false } ?? candidates.first
+    }
+
+    private func loadAntigravityConversations() -> [String: AntigravityConversation] {
         if !antigravityLoaded {
             antigravityLoaded = true
             // The CLI (agy) and the desktop app keep separate conversation stores.
             for dir in ["antigravity", "antigravity-cli"] {
-                antigravityTitles.merge(Self.readAntigravityTitles(dbPath: "\(home)/.gemini/\(dir)/conversation_summaries.db")) { $1 }
+                antigravityConversations.merge(Self.readAntigravityConversations(
+                    dbPath: "\(home)/.gemini/\(dir)/conversation_summaries.db")) { $1 }
             }
         }
-        return antigravityTitles[id.lowercased()]
+        return antigravityConversations
     }
 
-    static func readAntigravityTitles(dbPath: String) -> [String: String] {
+    private static func readAntigravityConversations(dbPath: String) -> [String: AntigravityConversation] {
         guard FileManager.default.fileExists(atPath: dbPath) else { return [:] }
         var db: OpaquePointer?
         let uri = "file:\(dbPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbPath)?mode=ro"
@@ -224,15 +258,24 @@ public final class AgentSessionDetector: @unchecked Sendable {
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 200)
         var statement: OpaquePointer?
-        let sql = "SELECT conversation_id, title FROM conversation_summaries WHERE title != ''"
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [:] }
-        defer { sqlite3_finalize(statement) }
-        var titles: [String: String] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let idText = sqlite3_column_text(statement, 0), let titleText = sqlite3_column_text(statement, 1) else { continue }
-            titles[String(cString: idText).lowercased()] = String(cString: titleText)
+        // Older stores have no parent column.
+        let hasParent = sqlite3_prepare_v2(db, "SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries",
+                                           -1, &statement, nil) == SQLITE_OK
+        if !hasParent {
+            sqlite3_finalize(statement)
+            statement = nil
+            guard sqlite3_prepare_v2(db, "SELECT conversation_id, title FROM conversation_summaries",
+                                     -1, &statement, nil) == SQLITE_OK else { return [:] }
         }
-        return titles
+        defer { sqlite3_finalize(statement) }
+        var conversations: [String: AntigravityConversation] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let idText = sqlite3_column_text(statement, 0) else { continue }
+            let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
+            let parent = hasParent ? sqlite3_column_text(statement, 2).map { String(cString: $0) } ?? "" : ""
+            conversations[String(cString: idText).lowercased()] = AntigravityConversation(title: title, parentID: parent)
+        }
+        return conversations
     }
 
     // MARK: Helpers

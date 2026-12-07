@@ -82,6 +82,34 @@ final class AgentSessionTests: XCTestCase {
         XCTAssertEqual(session?.name, "Ad platform proposal")
     }
 
+    func testPlainAgyFindsItsConversationFromOpenFiles() throws {
+        let store = home + "/.gemini/antigravity-cli"
+        let main = "129e3e82-445a-4b44-917d-395ce04a3ef6", sub = "ec9f1073-7b22-4305-9a3f-fd86c8b15971"
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(store + "/conversation_summaries.db", &db), SQLITE_OK)
+        sqlite3_exec(db, "CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT '', " +
+                         "parent_conversation_id text NOT NULL DEFAULT '');" +
+                         "INSERT INTO conversation_summaries VALUES ('\(main)', 'Portfolio', '');" +
+                         "INSERT INTO conversation_summaries VALUES ('\(sub)', '', '\(main)');",
+                     nil, nil, nil)
+        sqlite3_close(db)
+        let agy = process(pid: 5, command: "agy", path: "/Users/x/.local/bin/agy", args: "agy")
+
+        // The open conversation database names it.
+        let byDatabase = AgentSessionDetector(home: home, openFiles: { _ in
+            [store + "/brain/\(sub)/scratch", store + "/conversations/\(main).db-wal"] }).detect(agy)
+        XCTAssertEqual(byDatabase?.name, "Portfolio")
+        XCTAssertEqual(byDatabase?.sessionID, main)
+
+        // Only a subagent's folder is open: it resolves to the conversation that started it.
+        let bySubagent = AgentSessionDetector(home: home, openFiles: { _ in [store + "/brain/\(sub)/scratch"] }).detect(agy)
+        XCTAssertEqual(bySubagent?.name, "Portfolio")
+
+        let unknown = AgentSessionDetector(home: home, openFiles: { _ in [store + "/history.jsonl"] }).detect(agy)
+        XCTAssertNil(unknown?.name)
+        XCTAssertEqual(unknown?.title(cwd: "/work/site"), "Antigravity · site")
+    }
+
     func testGeminiCLIAndOrdinaryProcesses() {
         let detector = AgentSessionDetector(home: home, openFiles: { _ in [] })
         XCTAssertEqual(detector.detect(process(pid: 3, command: "node", path: "/opt/homebrew/bin/node",
