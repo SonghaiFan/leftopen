@@ -5,8 +5,8 @@ import LeftOpenCore
 /// Brings an AI session's terminal forward: selects its pane or tab where the host can be asked
 /// (Rex, herdr, tmux, Terminal.app, iTerm2), then activates the app. Nothing is typed into the
 /// session and nothing is closed.
-enum SessionFocuser {
-    enum Outcome: Equatable {
+public enum SessionFocuser {
+    public enum Outcome: Equatable, Sendable {
         /// The session's own pane or tab was selected and the app brought forward.
         case selected
         /// Only the app was brought forward; `hint` says why when there is something to do.
@@ -14,7 +14,7 @@ enum SessionFocuser {
         case failed(String)
     }
 
-    static func open(_ host: SessionHost) async -> Outcome {
+    public static func open(_ host: SessionHost) async -> Outcome {
         let selection = await Task.detached(priority: .userInitiated) { () -> (Bool, String?) in
             var selected = !host.panes.isEmpty
             var hint: String?

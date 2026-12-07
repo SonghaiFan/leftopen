@@ -1,5 +1,6 @@
 import AppKit
 import LeftOpenCore
+import LeftOpenControl
 import SwiftUI
 
 struct MenuPanel: View {
@@ -1006,8 +1007,8 @@ struct MenuPanel: View {
                         if let name = agent.name, !name.isEmpty {
                             infoRow(L("Session", "会话"), name)
                         }
-                        infoRow(L("Tool", "工具"), toolDescription(agent, command: activity.process.command))
-                        if let status = statusDescription(agent) {
+                        infoRow(L("Tool", "工具"), agent.toolDescription(command: activity.process.command))
+                        if let status = agent.statusLabel {
                             infoRow(L("Status", "状态"), status)
                         }
                         if let hold = agent.computerUse {
@@ -1427,20 +1428,6 @@ struct MenuPanel: View {
             case let .failed(message):
                 sessionOpenNotes[activity.id] = message
             }
-        }
-    }
-
-    /// Claude Code's executable is named after its version (`2.1.332`).
-    private func toolDescription(_ agent: AgentSession, command: String) -> String {
-        let isVersion = !command.isEmpty && command.allSatisfy { $0.isNumber || $0 == "." } && command.contains(".")
-        return isVersion ? "\(agent.tool.displayName) \(command)" : agent.tool.displayName
-    }
-
-    private func statusDescription(_ agent: AgentSession) -> String? {
-        switch agent.isWorking {
-        case true?: L("Working", "工作中")
-        case false?: L("Idle", "空闲")
-        case nil: agent.status
         }
     }
 

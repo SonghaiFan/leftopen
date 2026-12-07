@@ -6,11 +6,11 @@ import LeftOpenCore
 /// process (even when it's Google Chrome), so that exact process is activated, never the user's
 /// other Chrome windows. The Chrome extension drives the user's own Chrome, which is activated as is.
 /// Every click is decided again from the live process and its windows, not the last scan.
-enum BrowserFocuser {
-    static let chromeBundleID = "com.google.Chrome"
+public enum BrowserFocuser {
+    public static let chromeBundleID = "com.google.Chrome"
 
     /// The process a click would bring forward: the launched browser, or the user's own Chrome.
-    static func targetPID(for use: BrowserUse) -> Int32? {
+    public static func targetPID(for use: BrowserUse) -> Int32? {
         if let pid = use.browserPID { return pid }
         if use.tool == .chromeExtension {
             // An agent's own Chrome has the same bundle id: prefer the one the user opened (from launchd).
@@ -22,12 +22,12 @@ enum BrowserFocuser {
     }
 
     /// Whether a click can do anything at all; what it does is decided when clicked.
-    static func canShow(_ use: BrowserUse?) -> Bool {
+    public static func canShow(_ use: BrowserUse?) -> Bool {
         guard let use else { return false }
         return use.browserPID != nil || use.tool == .chromeExtension
     }
 
-    static func outcome(for use: BrowserUse) -> BrowserShowOutcome {
+    public static func outcome(for use: BrowserUse) -> BrowserShowOutcome {
         let target = targetPID(for: use)
         let app = target.flatMap { NSRunningApplication(processIdentifier: $0) }
         let alive = app.map { !$0.isTerminated } ?? false
@@ -37,7 +37,7 @@ enum BrowserFocuser {
 
     /// Shows the browser when it has a window, and otherwise says why not.
     @MainActor
-    static func show(_ use: BrowserUse) -> BrowserShowOutcome {
+    public static func show(_ use: BrowserUse) -> BrowserShowOutcome {
         let outcome = outcome(for: use)
         if case .focus(let pid) = outcome, let app = NSRunningApplication(processIdentifier: pid) {
             if app.isHidden { app.unhide() }

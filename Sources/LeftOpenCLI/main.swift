@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import LeftOpenCore
+import LeftOpenControl
 
 let isTTY = isatty(STDOUT_FILENO) != 0 && !CommandLine.arguments.contains("--no-color") && ProcessInfo.processInfo.environment["NO_COLOR"] == nil
 
@@ -27,6 +29,10 @@ func printSection(_ title: String, hint: String? = nil, activities: [Activity]) 
     guard !activities.isEmpty else { return }
     print("\n\(bold(title)) \(dim("(\(activities.count))"))")
     if let hint { print(dim(hint)) }
+    if activities.allSatisfy({ $0.agentSession != nil }) {
+        printAgentRows(activities)
+        return
+    }
     print(dim("\(pad("PORT", 8))\(pad("PID", 9))\(pad("OWNER", 24))\(pad("PROCESS", 16))\(pad("AGE", 8))\(pad("RAM", 9))SCOPE"))
     for activity in activities {
         let portStr = pad(activity.listener.port, 8)
@@ -40,6 +46,23 @@ func printSection(_ title: String, hint: String? = nil, activities: [Activity]) 
         if let marker = activity.projectMarker {
             print(dim("         ↳ \(compactPath(marker.root))"))
         }
+    }
+}
+
+/// AI sessions: the tool, whether it's working, and what it holds, instead of a version number.
+func printAgentRows(_ activities: [Activity]) {
+    print(dim("\(pad("PORT", 8))\(pad("PID", 9))\(pad("OWNER", 24))\(pad("TOOL", 13))\(pad("STATUS", 9))\(pad("AGE", 8))\(pad("RAM", 9))\(pad("SCOPE", 7))USING"))
+    for activity in activities {
+        let session = activity.agentSession!
+        let title = session.title(cwd: activity.process.cwd)
+        let status = session.statusLabel ?? "—"
+        let row = pad(activity.listener.port, 8) + pad(activity.process.pid, 9) + pad(String(title.prefix(22)), 24)
+            + pad(session.tool.displayName, 13)
+            + (session.isWorking == true ? green(pad(status, 9)) : pad(status, 9))
+            + pad(activity.process.compactUptime ?? "—", 8) + pad(activity.process.memoryUsage ?? "—", 9)
+        // scopeLabel is coloured, so pad the plain text first.
+        let scope = activity.scope == .local ? green(pad("LOCAL", 7)) : yellow(pad("LAN", 7))
+        print(row + scope + (session.usingSummary.map(cyan) ?? ""))
     }
 }
 
@@ -68,7 +91,15 @@ func printDetail(port: Int, activities: [Activity]) {
     print("\n\(bold("PORT \(port)")) · \(matches.count) listener\(matches.count == 1 ? "" : "s")")
     for (idx, activity) in matches.enumerated() {
         if idx > 0 { print(dim(String(repeating: "─", count: 56))) }
-        print("URL:        http://localhost:\(activity.listener.port)")
+        // An AI session's port is the agent's own (IDE bridge, MCP), not a page to open.
+        if let session = activity.agentSession {
+            print("Session:    \(session.title(cwd: activity.process.cwd))")
+            print("Tool:       \(session.toolDescription(command: activity.process.command))")
+            if let status = session.statusLabel { print("Status:     \(status)") }
+            if let id = session.sessionID { print("Session ID: \(id)") }
+        } else {
+            print("URL:        http://localhost:\(activity.listener.port)")
+        }
         print("Owner:      \(activity.inference.label)")
         print("Type:       \(activity.inference.category.rawValue)")
         if let uptime = activity.process.uptime {
@@ -110,6 +141,10 @@ func printDetail(port: Int, activities: [Activity]) {
         print("Reason:     \(activity.inference.reason)")
         if let protection = CloseService.protectionReason(for: activity) {
             print("Protection: \(yellow(protection))")
+        }
+        let commands = AgentSessionCommands.list(for: activity)
+        for (i, command) in commands.enumerated() {
+            print("\(i == 0 ? "Actions:    " : "            ")\(cyan(command))")
         }
     }
     print()
@@ -289,9 +324,81 @@ func runReleaseComputerUse(port: Int, dryRun: Bool, autoConfirm: Bool, activitie
     }
 }
 
+func runFocus(port: Int, dryRun: Bool, activities: [Activity]) async {
+    let activity = agentActivity(port: port, activities: activities)
+    let title = activity.agentSession!.title(cwd: activity.process.cwd)
+    guard let host = SessionHostResolver.resolve(pid: activity.process.pid, probe: .live), host.app != nil || !host.panes.isEmpty else {
+        print("\(yellow("NOT FOUND")) Couldn't find the terminal or app \(title) runs in.")
+        exit(1)
+    }
+    let place = host.displayName ?? host.app?.name ?? "terminal"
+    if dryRun {
+        print("\n\(bold("FOCUS SESSION"))")
+        print("Session:    \(title) (PID \(activity.process.pid))")
+        print("Terminal:   \(place)\(host.tty.map { " · \($0.replacingOccurrences(of: "/dev/", with: ""))" } ?? "")")
+        for pane in host.panes { print("Select:     \(pane.planDescription)") }
+        if let app = host.app { print("Activate:   \(app.name)\(app.pid.map { " (PID \($0))" } ?? "")") }
+        print(dim("\nDry run mode: nothing was focused.\n"))
+        return
+    }
+    switch await SessionFocuser.open(host) {
+    case .selected:
+        print("\(green("FOCUSED")) \(place) \(host.panes.last?.noun ?? "pane") for \(title).")
+    case let .appOnly(hint):
+        print("\(yellow("APP ONLY")) Brought \(host.app?.name ?? place) forward; couldn't select \(title)'s own \(host.panes.last?.noun ?? "pane").")
+        if let hint { print(dim(hint)) }
+    case let .failed(message):
+        print("\(red("ERROR")) \(message)")
+        exit(1)
+    }
+}
+
+/// Same decision as clicking the browser badge in the app, made from the live process and its windows.
+@MainActor
+func runShowBrowser(port: Int, dryRun: Bool, activities: [Activity]) {
+    let activity = agentActivity(port: port, activities: activities)
+    let session = activity.agentSession!
+    let title = session.title(cwd: activity.process.cwd)
+    guard let use = session.browserUse else {
+        print("\(yellow("NO BROWSER")) \(title) isn't using a browser.")
+        exit(1)
+    }
+    let outcome = dryRun ? BrowserFocuser.outcome(for: use) : BrowserFocuser.show(use)
+    let browser = use.tool == .chromeExtension ? "Chrome" : "\(use.tool.displayName) browser"
+    switch outcome {
+    case let .focus(pid):
+        let windows = BrowserWindows.liveCount(pid: pid)
+        if dryRun {
+            print("\n\(bold("SHOW BROWSER"))")
+            print("Session:    \(title) (PID \(activity.process.pid))")
+            print("Browser:    \(browser) · PID \(pid) · \(windows) window\(windows == 1 ? "" : "s")")
+            print(dim("\nDry run mode: nothing was brought forward.\n"))
+        } else {
+            print("\(green("SHOWN")) Brought \(title)'s \(browser) forward (PID \(pid)).")
+        }
+    case let .noWindows(pid, canClose):
+        print("\(yellow("NO WINDOW")) \(use.tool == .chromeExtension ? "Chrome is" : "This browser is") running with no windows open (PID \(pid)).")
+        if canClose { print("To close it: \(cyan("leftopen close-browser \(port)"))") }
+        exit(1)
+    case .closed:
+        print("\(yellow("CLOSED")) \(title)'s browser has closed.")
+        exit(1)
+    case .unavailable:
+        print("\(yellow("NO BROWSER OPEN")) \(title) has no browser to show.")
+        exit(1)
+    }
+}
+
 func runOpen(port: Int, activities: [Activity]) {
     let urlString = "http://localhost:\(port)"
-    let isListening = activities.contains { $0.listener.port == port }
+    let listeners = activities.filter { $0.listener.port == port }
+    if let agent = listeners.first(where: { $0.agentSession != nil }), listeners.allSatisfy({ $0.agentSession != nil }) {
+        let title = agent.agentSession!.title(cwd: agent.process.cwd)
+        print("\(yellow("AI SESSION")) Port \(port) belongs to \(title), not a web page.")
+        print("To jump to its terminal: \(cyan("leftopen focus \(port)"))")
+        exit(1)
+    }
+    let isListening = !listeners.isEmpty
     if !isListening {
         print(yellow("Notice: Nothing was detected listening on port \(port)."))
     }
@@ -335,9 +442,14 @@ func printJSON(snapshot: ScanSnapshot) {
             item["project"] = ["name": m.name, "root": m.root, "source": m.source]
         }
         if let agent = a.agentSession {
+            let host = SessionHostResolver.resolve(pid: a.process.pid, probe: .live)
             item["agentSession"] = ["tool": agent.tool.rawValue, "toolName": agent.tool.displayName,
+                                    "toolLabel": agent.toolDescription(command: a.process.command),
+                                    "title": agent.title(cwd: a.process.cwd),
                                     "name": agent.name as Any, "sessionId": agent.sessionID as Any,
-                                    "status": agent.status as Any,
+                                    "status": agent.status as Any, "statusLabel": agent.statusLabel as Any,
+                                    "terminalApp": host?.app?.name as Any, "tty": host?.tty as Any,
+                                    "commands": AgentSessionCommands.list(for: a),
                                     "computerUse": agent.computerUse.map { hold -> [String: Any] in
                                         ["state": hold.state.rawValue,
                                          "acquiredAt": ISO8601DateFormatter().string(from: hold.acquiredAt),
@@ -347,8 +459,7 @@ func printJSON(snapshot: ScanSnapshot) {
                                          "lastUsedAt": use.lastUsedAt.map { ISO8601DateFormatter().string(from: $0) } as Any,
                                          "browserPID": use.browserPID as Any,
                                          "windows": use.windows as Any] } as Any,
-                                    "terminal": SessionHostResolver.resolve(pid: a.process.pid, probe: .live)?
-                                        .displayName as Any]
+                                    "terminal": host?.displayName as Any]
         }
         list.append(item)
     }
@@ -417,21 +528,28 @@ func printHelp() {
 \(bold("LeftOpen")) — See what your tools left running on localhost.
 
 Usage:
-  leftopen [list]               Show all listening activity
-  leftopen <port>               Explain who owns a port
-  leftopen open <port>          Open http://localhost:<port> in default browser
-  leftopen close <port>         Gracefully close the process listening on a port
-  leftopen close --all-projects Gracefully close all dev project servers
-  leftopen close-browser <port>         Close the browser an AI session's Playwright/DevTools tool opened
-  leftopen release-computer-use <port>  End the AI session holding computer use (conversation is saved)
-  leftopen url [name|port|path]  Get verified project addresses (also supports --json)
-  leftopen --json               Print machine-readable output
+  leftopen [list]                       Show all listening activity
+  leftopen <port>                       Explain who owns a port
+  leftopen open <port>                  Open http://localhost:<port> in default browser
+  leftopen close <port>                 Gracefully close the process listening on a port
+  leftopen close --all-projects         Gracefully close all dev project servers
+  leftopen url [name|port|path]         Get verified project addresses (also supports --json)
+  leftopen --json                       Print machine-readable output
+
+AI sessions (Claude Code, Codex, Antigravity, Gemini CLI):
+  leftopen focus <port>                 Bring up the session's terminal pane or tab (alias: open-session)
+  leftopen show-browser <port>          Bring forward the browser the session is using
+  leftopen close-browser <port>         Close the browser the session's Playwright/DevTools tool opened
+  leftopen release-computer-use <port>  End the session holding computer use (conversation is saved)
 
 Options:
   --projects             Show dev project ports only
-  --no-ai                Hide AI sessions (Claude Code, Codex, Antigravity, Gemini CLI)
+  --ai                   Show AI sessions only
+  --computer-use         Show AI sessions holding computer use
+  --browser              Show AI sessions using a browser (with --computer-use: either)
+  --no-ai                Hide AI sessions
   --pid <pid>            Select a PID when multiple processes share a port
-  --dry-run              Preview a close without signalling anything
+  --dry-run              Preview an action without doing it
   --yes, -y              Confirm a close without an interactive prompt
   --no-color             Disable terminal colours
   -h, --help             Show this help
@@ -455,9 +573,13 @@ if args.contains("-v") || args.contains("--version") {
 let snapshot: ScanSnapshot
 do {
     let scanned = try Scanner.scan()
-    // --no-ai hides coding-agent sessions (Claude Code, Codex…) everywhere, closing included.
-    snapshot = args.contains("--no-ai")
-        ? ScanSnapshot(activities: scanned.activities.filter { $0.agentSession == nil }, limitations: scanned.limitations)
+    // --no-ai hides coding-agent sessions (Claude Code, Codex…) everywhere, closing included;
+    // --ai, --computer-use and --browser keep only (those) sessions.
+    let filter = AgentSessionFilter(arguments: args)
+    let hideAI = args.contains("--no-ai")
+    snapshot = hideAI || filter.isActive
+        ? ScanSnapshot(activities: scanned.activities.filter { (!hideAI || $0.agentSession == nil) && filter.keeps($0) },
+                       limitations: scanned.limitations)
         : scanned
 } catch {
     print("\(red("ERROR")) Scan failed: \(error.localizedDescription)")
@@ -535,6 +657,20 @@ if nonFlagArgs[0] == "close-browser" || nonFlagArgs[0] == "release-computer-use"
         runCloseBrowser(port: port, dryRun: dryRun, autoConfirm: autoConfirm, activities: snapshot.activities)
     } else {
         runReleaseComputerUse(port: port, dryRun: dryRun, autoConfirm: autoConfirm, activities: snapshot.activities)
+    }
+    exit(0)
+}
+
+if ["focus", "open-session", "show-browser"].contains(nonFlagArgs[0]) {
+    guard nonFlagArgs.count >= 2, let port = Int(nonFlagArgs[1]), port >= 1, port <= 65535 else {
+        print("\(red("ERROR")) Invalid or missing port. Usage: leftopen \(nonFlagArgs[0]) <port> [--dry-run]")
+        exit(1)
+    }
+    let dryRun = args.contains("--dry-run")
+    if nonFlagArgs[0] == "show-browser" {
+        runShowBrowser(port: port, dryRun: dryRun, activities: snapshot.activities)
+    } else {
+        await runFocus(port: port, dryRun: dryRun, activities: snapshot.activities)
     }
     exit(0)
 }

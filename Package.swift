@@ -11,12 +11,14 @@ let package = Package(
     ],
     targets: [
         .target(name: "LeftOpenCore", path: "Sources/LeftOpenCore"),
-        .executableTarget(name: "LeftOpenApp", dependencies: ["LeftOpenCore"], path: "Sources/LeftOpenApp",
+        // Focusing a session's terminal or browser: AppKit, shared by the app and the CLI.
+        .target(name: "LeftOpenControl", dependencies: ["LeftOpenCore"], path: "Sources/LeftOpenControl"),
+        .executableTarget(name: "LeftOpenApp", dependencies: ["LeftOpenCore", "LeftOpenControl"], path: "Sources/LeftOpenApp",
                           resources: [.copy("Resources/FranklinSignature.svg"), .copy("Resources/GitHubMark.svg"),
                                       .copy("Resources/DoorClose.aiff"), .copy("Resources/DoorOpen.aiff"),
                                       .copy("Resources/DancingDog.gif"),
                                       .copy("Resources/AgentClaude.svg"), .copy("Resources/AgentGemini.svg")]),
-        .executableTarget(name: "LeftOpenCLI", dependencies: ["LeftOpenCore"], path: "Sources/LeftOpenCLI"),
+        .executableTarget(name: "LeftOpenCLI", dependencies: ["LeftOpenCore", "LeftOpenControl"], path: "Sources/LeftOpenCLI"),
         .testTarget(name: "LeftOpenAppTests", dependencies: ["LeftOpenApp"], path: "Tests/LeftOpenAppTests"),
         .testTarget(name: "LeftOpenCoreTests", dependencies: ["LeftOpenCore"], path: "Tests/LeftOpenCoreTests"),
     ]
