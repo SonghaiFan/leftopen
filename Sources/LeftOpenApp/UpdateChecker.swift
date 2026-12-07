@@ -36,8 +36,14 @@ final class UpdateChecker: ObservableObject {
         return URLSession(configuration: configuration)
     }()
 
-    /// Nil for a development build, which has no version to compare.
-    let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap(ReleaseVersion.init)
+    /// `git describe` of a build made from source after the last release (`v0.5.8-18-gac4044c`).
+    /// Its plist still says the older source version, so it is not compared with releases.
+    static let sourceBuild = Bundle.main.infoDictionary?["LeftOpenSourceBuild"] as? String
+
+    /// Nil for a development or source build, which has no release version to compare.
+    let currentVersion = sourceBuild == nil
+        ? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap(ReleaseVersion.init)
+        : nil
 
     /// The cask leaves a Caskroom entry, and brew should do the upgrade so it keeps track of it.
     var installedWithHomebrew: Bool {

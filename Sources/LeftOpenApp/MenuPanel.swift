@@ -1,5 +1,6 @@
 import AppKit
 import LeftOpenCore
+import LeftOpenControl
 import SwiftUI
 
 struct MenuPanel: View {
@@ -20,6 +21,11 @@ struct MenuPanel: View {
     @State private var webURLs: [String: URL] = [:]
     @State private var portlessURLs: [String: [URL]] = [:]
     @State private var portlessError: String?
+    /// Where each AI session's terminal is, looked up when its page opens.
+    @State private var sessionHosts: [String: SessionHost] = [:]
+    @State private var sessionOpenNotes: [String: String] = [:]
+    /// Why Show Browser couldn't show anything, per session page; cleared on the next successful show.
+    @State private var browserNotes: [String: BrowserNote] = [:]
     @AppStorage("leftopen.portlessStateDirectory") private var portlessDirectory = "~/.portless"
     /// Sections the user folded or unfolded; the rest follow `defaultExpanded(_:)`.
     @State private var sectionExpansion: [PortCategory: Bool] = [:]
@@ -150,7 +156,7 @@ struct MenuPanel: View {
     private var path: [Page] {
         var pages: [Page] = [.list]
         if model.selectedActivityID != nil { pages.append(.port) }
-        if model.pendingPlan != nil || model.pendingBatchPlans != nil { pages.append(.review) }
+        if model.pendingPlan != nil || model.pendingBatchPlans != nil || model.pendingAgentAction != nil { pages.append(.review) }
         return pages
     }
 
@@ -163,7 +169,9 @@ struct MenuPanel: View {
     private var panelBackground: Color { AppAppearance.surface }
 
     private func goBack() {
-        if model.pendingBatchPlans != nil {
+        if model.pendingAgentAction != nil {
+            model.pendingAgentAction = nil
+        } else if model.pendingBatchPlans != nil {
             model.pendingBatchPlans = nil
         } else if model.pendingPlan != nil {
             model.pendingPlan = nil
@@ -243,6 +251,54 @@ struct MenuPanel: View {
         Task { await model.previewClose(activity) }
     }
 
+    /// Only a browser the session's own tool launched can be closed; the extension drives the user's Chrome.
+    static func canCloseBrowser(_ use: BrowserUse?) -> Bool {
+        guard let use else { return false }
+        return use.browserPID != nil && use.tool != .chromeExtension
+    }
+
+    private func closeBrowserAction(for activity: Activity) -> (() -> Void)? {
+        Self.canCloseBrowser(activity.agentSession?.browserUse) ? { closeBrowser(activity) } : nil
+    }
+
+    private func releaseAction(for activity: Activity) -> (() -> Void)? {
+        activity.agentSession?.computerUse != nil ? { releaseComputerUse(activity) } : nil
+    }
+
+    private func closeBrowser(_ activity: Activity) {
+        Task { await model.previewCloseBrowser(activity) }
+    }
+
+    /// Shows the session's browser, or opens its page with a note saying why there's nothing to show.
+    private func showBrowser(_ activity: Activity) {
+        guard let use = activity.agentSession?.browserUse else { return }
+        let note: BrowserNote?
+        switch BrowserFocuser.show(use) {
+        case .focus:
+            note = nil
+        case .noWindows(_, let canClose):
+            note = BrowserNote(message: use.browserPID != nil
+                                   ? L("This browser is running with no windows open.", "此浏览器正在运行，但没有打开的窗口。")
+                                   : L("Chrome is running with no windows open.", "Chrome 正在运行，但没有打开的窗口。"),
+                               canClose: canClose)
+        case .closed:
+            note = BrowserNote(message: L("The browser has closed.", "浏览器已关闭。"), canClose: false)
+            Task { await model.refresh() }
+        case .unavailable:
+            note = BrowserNote(message: L("There's no browser to show.", "没有可显示的浏览器。"), canClose: false)
+        }
+        browserNotes[activity.id] = note
+        if note != nil, model.selectedActivityID != activity.id { showDetails(activity) }
+    }
+
+    private func showBrowserAction(for activity: Activity) -> (() -> Void)? {
+        BrowserFocuser.canShow(activity.agentSession?.browserUse) ? { showBrowser(activity) } : nil
+    }
+
+    private func releaseComputerUse(_ activity: Activity) {
+        Task { await model.previewReleaseComputerUse(activity) }
+    }
+
     private func closeNow(_ activity: Activity) {
         Task { await model.closeNow(activity) }
     }
@@ -295,7 +351,9 @@ struct MenuPanel: View {
         case .port:
             if let activity = selectedActivity { portPage(activity) } else { vanishedPage }
         case .review:
-            if let plans = model.pendingBatchPlans {
+            if let action = model.pendingAgentAction {
+                agentReviewPage(action)
+            } else if let plans = model.pendingBatchPlans {
                 batchReviewPage(plans)
             } else if let plan = model.pendingPlan {
                 reviewPage(plan)
@@ -702,13 +760,18 @@ struct MenuPanel: View {
                         icon: group.primary,
                         title: group.primary.inference.label,
                         subtitle: group.subtitle,
+                        computerUse: group.primary.agentSession?.computerUse,
+                        browserUse: group.primary.agentSession?.browserUse,
+                        onShowBrowser: showBrowserAction(for: group.primary),
                         isLAN: group.scope == .lan,
                         closeFailed: model.awaitsForceClose(group.primary),
                         allowsSwipe: false,
                         alignIdentityWithPorts: expanded,
                         disclosure: expanded,
                         onSelect: { toggle(group) },
-                        onClose: nil
+                        onClose: nil,
+                        onCloseBrowser: closeBrowserAction(for: group.primary),
+                        onReleaseComputerUse: releaseAction(for: group.primary)
                     )
                     .contextMenu { contextMenu(for: group.activities) }
 
@@ -728,13 +791,18 @@ struct MenuPanel: View {
                     icon: activity,
                     title: activity.inference.label,
                     subtitle: fixed.binding(for: activity).map { "\($0.name).localhost" } ?? group.subtitle,
+                    computerUse: activity.agentSession?.computerUse,
+                    browserUse: activity.agentSession?.browserUse,
+                    onShowBrowser: showBrowserAction(for: activity),
                     fixedName: fixed.binding(for: activity)?.name,
                     trailing: activity.process.compactUptime,
                     isLAN: activity.scope == .lan,
                     closeFailed: model.awaitsForceClose(activity),
                     onSelect: { showDetails(activity) },
                     onFixedAddress: fixedAddressAction(for: activity),
-                    onClose: closeTarget.map { target in { closeNow(target) } }
+                    onClose: closeTarget.map { target in { closeNow(target) } },
+                    onCloseBrowser: closeBrowserAction(for: activity),
+                    onReleaseComputerUse: releaseAction(for: activity)
                 )
                 .contextMenu { contextMenu(for: group.activities) }
             }
@@ -794,8 +862,11 @@ struct MenuPanel: View {
         let port = activity.listener.port
         let protection = CloseService.protectionReason(for: activity,
             safetyProtectionEnabled: settings.safetyProtectionEnabled)
-        let webURL = browserURL(for: activity)
+        let agent = activity.agentSession
+        // An agent's port is its own bridge (IDE, MCP callback), not a page to browse.
+        let webURL = agent == nil ? browserURL(for: activity) : nil
         let folder = revealTarget(for: activity)
+        let host = agent == nil ? nil : sessionHosts[activity.id]
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 12) {
@@ -811,8 +882,32 @@ struct MenuPanel: View {
                     ScopeLabel(scope: activity.scope)
                 }
 
-                if webURL != nil || folder != nil || protection == nil {
+                let showsBrowserButton = BrowserFocuser.canShow(agent?.browserUse)
+                if webURL != nil || folder != nil || protection == nil || host?.buttonName != nil {
                     HStack(spacing: 6) {
+                        if let host, let name = host.buttonName {
+                            Button {
+                                openSession(host, for: activity)
+                            } label: {
+                                Label(L("Open in \(name)", "在 \(name) 中打开"),
+                                      systemImage: host.app?.family == .other && host.multiplexerName == nil
+                                          ? "macwindow" : "terminal")
+                            }
+                            .keyboardShortcut("o", modifiers: .command)
+                            .help(host.canSelectPane
+                                  ? L("Bring this session's \(host.displayName ?? name) pane to the front (⌘O)",
+                                      "将此会话所在的 \(host.displayName ?? name) 窗格切换到前台 (⌘O)")
+                                  : L("Bring \(name) to the front (⌘O)", "将 \(name) 切换到前台 (⌘O)"))
+                        }
+                        if showsBrowserButton, let browser = agent?.browserUse {
+                            Button {
+                                showBrowser(activity)
+                            } label: {
+                                Label(L("Browser", "浏览器"), systemImage: "globe")
+                            }
+                            .help(L("Show the \(browser.tool.displayName) browser this session uses", "显示此会话使用的 \(browser.tool.displayName) 浏览器"))
+                            .accessibilityLabel(L("Show Browser", "显示浏览器"))
+                        }
                         if let webURL {
                             Button {
                                 NSWorkspace.shared.open(webURL)
@@ -833,6 +928,8 @@ struct MenuPanel: View {
                                 reveal(folder)
                             } label: {
                                 Label(L("Reveal", "显示"), systemImage: "folder")
+                                    // Room for the session's Browser button.
+                                    .labelStyle(showsBrowserButton ? AnyLabelStyle(.iconOnly) : AnyLabelStyle(.titleAndIcon))
                             }
                             .help(L("Reveal \(compactPath(folder)) in Finder", "在访达中显示 \(compactPath(folder))"))
                         }
@@ -856,6 +953,36 @@ struct MenuPanel: View {
                     .controlSize(.small)
                 }
 
+                if let note = sessionOpenNotes[activity.id] {
+                    Text(note)
+                        .font(AppAppearance.secondary)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let note = browserNotes[activity.id] {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text(note.message)
+                            .font(AppAppearance.secondary)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if note.canClose {
+                            Button(L("Close It…", "关闭它…")) {
+                                browserNotes[activity.id] = nil
+                                closeBrowser(activity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help(L("Close the browser this session opened", "关闭此会话打开的浏览器"))
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                }
+
                 if let protection {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "lock.fill")
@@ -876,7 +1003,38 @@ struct MenuPanel: View {
 
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
-                    infoRow(L("Command", "命令"), activity.process.command)
+                    if let agent {
+                        if let name = agent.name, !name.isEmpty {
+                            infoRow(L("Session", "会话"), name)
+                        }
+                        infoRow(L("Tool", "工具"), agent.toolDescription(command: activity.process.command))
+                        if let status = agent.statusLabel {
+                            infoRow(L("Status", "状态"), status)
+                        }
+                        if let hold = agent.computerUse {
+                            infoRow(L("Computer use", "电脑操控"), hold.summary(),
+                                    action: (L("Release…", "释放…"),
+                                             L("End this session to release computer use", "结束此会话以释放电脑操控"),
+                                             { releaseComputerUse(activity) }))
+                        }
+                        if let browser = agent.browserUse {
+                            infoRow(L("Browser use", "浏览器操控"), browser.summary(),
+                                    action: Self.canCloseBrowser(browser)
+                                        ? (L("Close…", "关闭…"),
+                                           L("Close the browser this session opened", "关闭此会话打开的浏览器"),
+                                           { closeBrowser(activity) })
+                                        : nil)
+                        }
+                        if let id = agent.sessionID {
+                            infoRow(L("Session ID", "会话 ID"), id)
+                        }
+                        if let terminal = host?.displayName {
+                            let tty = host?.tty.map { " · " + ($0 as NSString).lastPathComponent } ?? ""
+                            infoRow(L("Terminal", "终端"), terminal + tty)
+                        }
+                    } else {
+                        infoRow(L("Command", "命令"), activity.process.command)
+                    }
                     infoRow("PID", String(activity.process.pid))
                     if let uptime = activity.process.uptime {
                         infoRow(L("Uptime", "运行时长"), uptime)
@@ -892,9 +1050,11 @@ struct MenuPanel: View {
                     }
                 }
 
-                Divider()
-                PortlessProjectView(activity: activity, webURL: webURLs[activity.id],
-                                    urls: portlessURLs[activity.id] ?? [], readError: portlessError)
+                if agent == nil {
+                    Divider()
+                    PortlessProjectView(activity: activity, webURL: webURLs[activity.id],
+                                        urls: portlessURLs[activity.id] ?? [], readError: portlessError)
+                }
 
                 Divider()
                 DisclosureGroup(L("Owner evidence", "归属证据"), isExpanded: $evidenceExpanded) {
@@ -922,6 +1082,7 @@ struct MenuPanel: View {
             }
             .padding(14)
         }
+        .task(id: activity.id) { await resolveSessionHost(activity) }
     }
 
     private var vanishedPage: some View {
@@ -993,6 +1154,50 @@ struct MenuPanel: View {
             }
             confirmBar(plan.otherPorts.isEmpty ? L("Close Port", "关闭端口") : L("Close Ports", "关闭这些端口")) {
                 Task { await model.confirmClose() }
+            }
+        }
+    }
+
+    private func agentReviewPage(_ action: AgentAction) -> some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch action {
+                    case .closeBrowser(let plan, let title):
+                        Text(L("Close the browser this session opened?", "关闭此会话打开的浏览器？"))
+                            .font(.title3.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L("The session keeps running and can open a new one. LeftOpen sends SIGTERM to the browser only, and SIGKILL if it hasn't closed after a few seconds.",
+                               "会话会继续运行，之后可以再打开新的浏览器。LeftOpen 只向该浏览器发送 SIGTERM，几秒后仍未关闭才发送 SIGKILL。"))
+                            .font(AppAppearance.body)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Divider()
+                        infoRow(L("Session", "会话"), title)
+                        infoRow(L("Browser", "浏览器"), "\(plan.tool.displayName) · PID \(String(plan.browserPID))")
+                        infoRow(L("Executable", "可执行文件"), compactPath(plan.executablePath))
+                    case .releaseComputerUse(let plan, let title):
+                        Text(L("End \(title) to release computer use?", "结束 \(title) 以释放电脑操控？"))
+                            .font(.title3.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L("A session holds computer use until it ends, so this ends the session, like pressing Ctrl-C twice in its terminal. Its conversation is saved and can be resumed.",
+                               "会话会一直占用电脑操控直到结束，因此这会结束该会话（相当于在其终端按两次 Ctrl-C）。对话会被保存，之后可以恢复。"))
+                            .font(AppAppearance.body)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Divider()
+                        infoRow(L("Session", "会话"), title)
+                        infoRow(L("Session ID", "会话 ID"), plan.sessionID)
+                        infoRow("PID", String(plan.sessionPID))
+                    }
+                }
+                .padding(14)
+            }
+            switch action {
+            case .closeBrowser:
+                confirmBar(L("Close Browser", "关闭浏览器")) { Task { await model.confirmAgentAction() } }
+            case .releaseComputerUse:
+                confirmBar(L("End Session", "结束会话")) { Task { await model.confirmAgentAction() } }
             }
         }
     }
@@ -1072,6 +1277,30 @@ struct MenuPanel: View {
         }
     }
 
+    /// A detail row with a small destructive action at its end (Close… / Release…).
+    private func infoRow(_ title: String, _ value: String,
+                         action: (label: String, help: String, run: () -> Void)?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title)
+                .foregroundStyle(.secondary)
+                .frame(width: 80, alignment: .leading)
+            Text(value)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let action {
+                Button(action: action.run) {
+                    Text(action.label).foregroundStyle(Color(nsColor: .systemRed))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isPreparingClose || model.isClosing)
+                .help(action.help)
+                .accessibilityLabel(action.help)
+            }
+        }
+        .font(.system(size: 12))
+    }
+
     private func infoRow(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(title)
@@ -1146,6 +1375,15 @@ struct MenuPanel: View {
             }
         }
         Button(L("Copy PID", "复制 PID")) { copy(String(primary.process.pid)) }
+        if Self.canCloseBrowser(primary.agentSession?.browserUse) || primary.agentSession?.computerUse != nil {
+            Divider()
+            if Self.canCloseBrowser(primary.agentSession?.browserUse) {
+                Button(L("Close Browser…", "关闭浏览器…")) { closeBrowser(primary) }
+            }
+            if primary.agentSession?.computerUse != nil {
+                Button(L("Release Computer Use…", "释放电脑操控…")) { releaseComputerUse(primary) }
+            }
+        }
         if let folder = revealTarget(for: primary) {
             Divider()
             Button(L("Reveal in Finder", "在访达中显示")) { reveal(folder) }
@@ -1162,6 +1400,33 @@ struct MenuPanel: View {
                 Button(model.awaitsForceClose(activity)
                        ? L("Force Close PID \(String(activity.process.pid))", "强制关闭 PID \(String(activity.process.pid))")
                        : L("Close Port \(String(activity.listener.port))…", "关闭端口 \(String(activity.listener.port))…")) { close(activity) }
+            }
+        }
+    }
+
+    // MARK: - AI Sessions
+
+    /// Looks the host up off the main thread; it reads a few processes and bundles.
+    private func resolveSessionHost(_ activity: Activity) async {
+        guard activity.agentSession != nil else { return }
+        let pid = activity.process.pid
+        let host = await Task.detached(priority: .userInitiated) {
+            SessionHostResolver.resolve(pid: pid, probe: .live)
+        }.value
+        guard !Task.isCancelled else { return }
+        sessionHosts[activity.id] = host
+    }
+
+    private func openSession(_ host: SessionHost, for activity: Activity) {
+        sessionOpenNotes[activity.id] = nil
+        Task {
+            switch await SessionFocuser.open(host) {
+            case .selected, .appOnly(hint: nil):
+                sessionOpenNotes[activity.id] = nil
+            case let .appOnly(hint?):
+                sessionOpenNotes[activity.id] = hint
+            case let .failed(message):
+                sessionOpenNotes[activity.id] = message
             }
         }
     }
@@ -1299,6 +1564,17 @@ private struct ListenerGroup: Identifiable {
     var subtitle: String {
         if pids.count > 1 { return L("\(pids.count) processes", "\(pids.count) 个进程") }
         let pid = "PID \(primary.process.pid)"
+        if let agent = primary.agentSession {
+            // The title is the conversation; say which tool, where it runs and whether it's busy.
+            var parts = [agent.tool.displayName]
+            if let cwd = primary.process.cwd, cwd != "/", cwd != NSHomeDirectory() { parts.append(compactPath(cwd)) }
+            switch agent.isWorking {
+            case true?: parts.append(L("Working", "运行中"))
+            case false?: parts.append(L("Idle", "空闲"))
+            case nil: parts.append(pid)
+            }
+            return parts.joined(separator: " · ")
+        }
         if primary.editorPreview != nil, let app = primary.applicationBundle {
             return "\(app.name) · \(pid)"
         }
@@ -1319,6 +1595,12 @@ private struct PortRow: View {
     var icon: Activity?
     let title: String
     var subtitle: String?
+    /// Shown beside the title: the session that holds screen control.
+    var computerUse: ComputerUseHold?
+    /// Shown beside the title: the session drives, or keeps open, a browser.
+    var browserUse: BrowserUse?
+    /// Shows that browser, or explains why it can't.
+    var onShowBrowser: (() -> Void)?
     var fixedName: String?
     var trailing: String?
     var isLAN = false
@@ -1331,6 +1613,10 @@ private struct PortRow: View {
     var onSelect: (() -> Void)?
     var onFixedAddress: (() -> Void)?
     var onClose: (() -> Void)?
+    /// Reviews closing the browser this session's browser tool launched.
+    var onCloseBrowser: (() -> Void)?
+    /// Reviews ending this session so it lets go of computer use.
+    var onReleaseComputerUse: (() -> Void)?
 
     @StateObject private var swipe = SwipeTracker()
     @Environment(\.isEnabled) private var isEnabled
@@ -1390,6 +1676,15 @@ private struct PortRow: View {
             .accessibilityAddTraits(onSelect == nil ? [] : .isButton)
             .accessibilityAction { onSelect?() }
             .accessibilityActions {
+                if let onShowBrowser {
+                    Button(L("Show Browser", "显示浏览器"), action: onShowBrowser)
+                }
+                if let onCloseBrowser {
+                    Button(L("Close Browser", "关闭浏览器"), action: onCloseBrowser)
+                }
+                if let onReleaseComputerUse {
+                    Button(L("Release Computer Use", "释放电脑操控"), action: onReleaseComputerUse)
+                }
                 if let onFixedAddress {
                     Button(fixedName == nil ? L("Fixed address", "固定地址") : L("Unlink", "停用地址"), action: onFixedAddress)
                 }
@@ -1440,9 +1735,20 @@ private struct PortRow: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(AppAppearance.body.weight(.medium))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(AppAppearance.body.weight(.medium))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if let computerUse {
+                        ComputerUseBadge(hold: computerUse, onRelease: onReleaseComputerUse)
+                    }
+                    if let browserUse {
+                        BrowserUseBadge(use: browserUse,
+                                        onShow: onShowBrowser,
+                                        onClose: onCloseBrowser)
+                    }
+                }
                 if let subtitle {
                     Text(subtitle)
                         .font(AppAppearance.secondary)
@@ -1947,4 +2253,109 @@ struct ProjectShortcutGrid<Content: View>: View {
             content()
         }
     }
+}
+
+/// A globe and "Active"/"Open"/"Recent" beside the title of a session that uses a browser. When the
+/// browser can be brought forward, the badge is a button that does it; the row's own click still
+/// opens the details everywhere else.
+private struct BrowserUseBadge: View {
+    let use: BrowserUse
+    var onShow: (() -> Void)?
+    var onClose: (() -> Void)?
+
+    private var detail: String { L("Browser use", "浏览器操控") + " · " + use.summary() }
+
+    private var clickHint: String {
+        use.state == .noWindow
+            ? L("No window to show. Click for details.", "没有可显示的窗口。点按查看详情。")
+            : L("Click to show the browser", "点按以显示浏览器")
+    }
+
+    var body: some View {
+        if let onShow {
+            Button(action: onShow) { capsule }
+                .buttonStyle(.plain)
+                // A taller hit target than the capsule, without changing the row's layout.
+                .padding(.vertical, 12)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+                .padding(.vertical, -12)
+                .padding(.horizontal, -4)
+                .help(detail + "\n" + clickHint)
+                .accessibilityLabel(L("Show Browser", "显示浏览器") + ", " + detail)
+                .contextMenu { menu }
+        } else {
+            capsule
+                .help(detail)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(detail)
+                .contextMenu { menu }
+        }
+    }
+
+    @ViewBuilder
+    private var menu: some View {
+        if let onShow { Button(L("Show Browser", "显示浏览器"), action: onShow) }
+        if let onClose { Button(L("Close Browser…", "关闭浏览器…"), action: onClose) }
+    }
+
+    private var capsule: some View {
+        let tint = use.state == .active ? Color.green : use.state == .open ? Color.blue : Color.secondary
+        return HStack(spacing: 3) {
+            Image(systemName: "globe")
+            Text(use.stateLabel)
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1)
+        .background(tint.opacity(0.15), in: Capsule())
+        .lineLimit(1)
+        .fixedSize()
+    }
+}
+
+/// A screen-control icon and "Active"/"Standby" beside the title of the session that holds screen control.
+private struct ComputerUseBadge: View {
+    let hold: ComputerUseHold
+    var onRelease: (() -> Void)?
+
+    var body: some View {
+        let active = hold.state == .active
+        HStack(spacing: 3) {
+            Image(systemName: "cursorarrow.rays")
+            Text(hold.stateLabel)
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(active ? Color.green : Color.secondary)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1)
+        .background((active ? Color.green : Color.secondary).opacity(0.15), in: Capsule())
+        .lineLimit(1)
+        .fixedSize()
+        .help(L("Computer use", "电脑操控") + " · " + hold.summary())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(L("Computer use", "电脑操控") + ", " + hold.summary())
+        .contextMenu {
+            if let onRelease { Button(L("Release Computer Use…", "释放电脑操控…"), action: onRelease) }
+        }
+    }
+}
+
+/// Lets one label switch between styles.
+private struct AnyLabelStyle: LabelStyle {
+    private let make: (Configuration) -> AnyView
+
+    init<S: LabelStyle>(_ style: S) {
+        make = { AnyView(style.makeBody(configuration: $0)) }
+    }
+
+    func makeBody(configuration: Configuration) -> some View { make(configuration) }
+}
+
+/// Why Show Browser had nothing to bring forward.
+struct BrowserNote: Equatable {
+    let message: String
+    /// Offer to close it: only a browser the session launched.
+    let canClose: Bool
 }

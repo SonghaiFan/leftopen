@@ -100,6 +100,7 @@ public final class AppSettings: ObservableObject {
         static let safetyProtectionEnabled = "leftopen.safetyProtectionEnabled"
         static let soundEffectsEnabled = "leftopen.soundEffectsEnabled"
         static let showProjectDock = "leftopen.showProjectDock"
+        static let showAISessions = "leftopen.showAISessions"
         static let soundVolume = "leftopen.soundVolume"
     }
 
@@ -131,6 +132,11 @@ public final class AppSettings: ObservableObject {
 
     @Published public var showProjectDock: Bool {
         didSet { defaults.set(showProjectDock, forKey: Keys.showProjectDock) }
+    }
+
+    /// Coding-agent sessions (Claude Code, Codex…) in their own section; off hides them everywhere.
+    @Published public var showAISessions: Bool {
+        didSet { defaults.set(showAISessions, forKey: Keys.showAISessions) }
     }
 
     @Published public var soundVolume: Double {
@@ -182,6 +188,7 @@ public final class AppSettings: ObservableObject {
         self.menuBarBadgeMode = MenuBarBadgeMode(rawValue: storedBadge) ?? .closable
 
         self.showProjectDock = defaults.object(forKey: Keys.showProjectDock) as? Bool ?? true
+        self.showAISessions = defaults.object(forKey: Keys.showAISessions) as? Bool ?? true
 
         self.checkForUpdates = defaults.object(forKey: Keys.checkForUpdates) as? Bool ?? true
 

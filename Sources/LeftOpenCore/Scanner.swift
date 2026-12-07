@@ -289,6 +289,7 @@ public enum Scanner {
             limitations.append(L("launchd jobs were unavailable; services it restarts may be listed as closable.",
                                   "无法读取 launchd 任务，会被自动重启的服务可能显示为可关闭。"))
         }
+        let agents = AgentSessionDetector()
         let activities = listeners.map { listener in
             let table = processTable[listener.pid]
             let process = ProcessFact(pid: listener.pid, ppid: table?.ppid, command: listener.command,
@@ -303,8 +304,14 @@ public enum Scanner {
                 launchedPath: table?.executablePath, project: project)
             let preview = bundle?.direct == true
                 ? EditorPreview.detect(listener, mappedPaths: mappedPathsByPID[listener.pid] ?? []) : nil
+            let agent = preview == nil ? agents.detect(process) : nil
             let inference: OwnerInference
-            if let preview, project == nil {
+            if let agent {
+                // Never a project, so "close all project servers" can't end a conversation.
+                inference = OwnerInference(label: agent.title(cwd: process.cwd), category: .service, confidence: "high",
+                    reason: L("A \(agent.tool.displayName) session\(agent.sessionID.map { " (\($0))" } ?? "") holds this port. Closing it ends the conversation.",
+                              "\(agent.tool.displayName) 会话\(agent.sessionID.map { "（\($0)）" } ?? "")占用此端口。关闭会结束该对话。"))
+            } else if let preview, project == nil {
                 inference = OwnerInference(label: preview.name, category: .service, confidence: "high",
                     reason: L("Verified Live Server reload code on this listener, hosted by \(bundle?.name ?? "an editor"). Its project folder is unknown; the shared editor process remains protected.",
                               "此端口已验证 Live Server 刷新代码，由 \(bundle?.name ?? "编辑器") 托管。项目目录未知；共享编辑器进程仍受保护。"))
@@ -316,6 +323,7 @@ public enum Scanner {
                 scope: listenerScope(listener.addresses), inference: inference,
                 launchdJob: launchdJobs[listener.pid] ?? process.ppid.flatMap { launchdJobs[$0] })
             activity.editorPreview = preview
+            activity.agentSession = agent
             return activity
         }
         return ScanSnapshot(activities: activities, limitations: limitations)

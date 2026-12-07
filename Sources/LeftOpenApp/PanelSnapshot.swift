@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 /// Developer hook for marketing assets: launched with `LEFTOPEN_SNAPSHOT=/path/out.png`
 /// the app scans, lets icons resolve, renders the panel at 2x (independent of the
 /// display's scale factor) and exits. `LEFTOPEN_SETTINGS_SNAPSHOT` renders Settings instead. `LEFTOPEN_SNAPSHOT_DARK=1` renders the dark variant.
+/// `LEFTOPEN_SNAPSHOT_PAGE=port:<n>` renders that port's detail page.
 @MainActor
 enum PanelSnapshot {
     private static var gesturePreviewWindow: NSWindow?
@@ -46,8 +47,12 @@ enum PanelSnapshot {
                 }
             }
             try? await Task.sleep(for: .seconds(4))
-            if ProcessInfo.processInfo.environment["LEFTOPEN_SNAPSHOT_PAGE"] == "vanished" {
+            let page = ProcessInfo.processInfo.environment["LEFTOPEN_SNAPSHOT_PAGE"] ?? ""
+            if page == "vanished" {
                 model.selectedActivityID = "snapshot-vanished"
+            } else if page.hasPrefix("port:"), let port = Int(page.dropFirst("port:".count)) {
+                // A port's detail page, e.g. `port:51867`.
+                model.selectedActivityID = model.snapshot.activities.first { $0.listener.port == port }?.id
             }
 
             // ImageRenderer only draws pure SwiftUI (AppKit-backed controls become placeholders),

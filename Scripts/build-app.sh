@@ -51,6 +51,13 @@ mkdir -p "${app_path}/Contents/Resources/Portless"
 cp -R "${project_dir}/.build/portless-runtime/." "${app_path}/Contents/Resources/Portless/"
 zsh "${project_dir}/Scripts/sign-portless-runtime.sh" "${app_path}/Contents/Resources/Portless"
 plutil -replace CFBundleIdentifier -string "$bundle_id" "${app_path}/Contents/Info.plist"
+# Releases set the version in CI. A build of later source keeps the source plist's older number,
+# so the update check would offer the release it already contains; mark it as a source build.
+source_version="$(plutil -extract CFBundleShortVersionString raw "${app_path}/Contents/Info.plist")"
+latest_tag="$(git -C "$project_dir" describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' 2>/dev/null || true)"
+if [[ -n "$latest_tag" ]] && python3 -c 'import sys; v=lambda s: tuple(map(int, s.lstrip("v").split("."))); sys.exit(0 if v(sys.argv[1]) < v(sys.argv[2]) else 1)' "$source_version" "$latest_tag" 2>/dev/null; then
+  plutil -insert LeftOpenSourceBuild -string "$(git -C "$project_dir" describe --tags --dirty --always)" "${app_path}/Contents/Info.plist"
+fi
 if [[ -n "${LEFTOPEN_APP_DISPLAY_NAME:-}" ]]; then
   plutil -replace CFBundleDisplayName -string "$LEFTOPEN_APP_DISPLAY_NAME" "${app_path}/Contents/Info.plist"
   plutil -replace CFBundleName -string "$LEFTOPEN_APP_DISPLAY_NAME" "${app_path}/Contents/Info.plist"

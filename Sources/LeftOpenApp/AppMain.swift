@@ -64,6 +64,18 @@ final class LaunchAtLoginManager: ObservableObject {
     }
 }
 
+enum AgentAction: Identifiable {
+    case closeBrowser(BrowserClosePlan, title: String)
+    case releaseComputerUse(ComputerUseReleasePlan, title: String)
+
+    var id: String {
+        switch self {
+        case .closeBrowser(let plan, _): plan.id
+        case .releaseComputerUse(let plan, _): plan.id
+        }
+    }
+}
+
 @MainActor
 final class MenuModel: ObservableObject {
     @Published var snapshot = ScanSnapshot(activities: [], limitations: [])
@@ -73,6 +85,8 @@ final class MenuModel: ObservableObject {
     @Published var isClosing = false
     @Published var pendingPlan: ClosePlan?
     @Published var pendingBatchPlans: [ClosePlan]?
+    /// A reviewed action on what an AI session holds: its launched browser, or computer use.
+    @Published var pendingAgentAction: AgentAction?
     @Published private(set) var notice: Notice?
     @Published private(set) var forceCloseOffer: ForceCloseOffer?
     @Published var selectedActivityID: String?
@@ -84,6 +98,7 @@ final class MenuModel: ObservableObject {
     private var scanLoop: Task<Void, Never>?
     private var rescanRequested = false
     private var settingsObserver: AnyCancellable?
+    private var aiSessionsObserver: AnyCancellable?
     private var languageObserver: AnyCancellable?
     private var safetyProtectionObserver: AnyCancellable?
     private var previousListeningPorts: Set<Int>?
@@ -91,10 +106,12 @@ final class MenuModel: ObservableObject {
     /// Hide a closing row optimistically until the follow-up scan confirms the result.
     var visible: ScanSnapshot {
         let ignored = Set(AppSettings.shared.ignoredPorts)
-        guard !closingActivityIDs.isEmpty || !ignored.isEmpty else { return snapshot }
+        let hideAI = !AppSettings.shared.showAISessions
+        guard !closingActivityIDs.isEmpty || !ignored.isEmpty || hideAI else { return snapshot }
         return ScanSnapshot(
             activities: snapshot.activities.filter {
                 !closingActivityIDs.contains($0.id) && !ignored.contains($0.listener.port)
+                    && !(hideAI && $0.agentSession != nil)
             },
             limitations: snapshot.limitations
         )
@@ -118,6 +135,13 @@ final class MenuModel: ObservableObject {
         _ = FixedAddressManager.shared
         Task { await refresh() }
         scheduleRefresh(AppSettings.shared.refreshInterval)
+        // Hiding AI sessions changes every count, the badge included.
+        aiSessionsObserver = AppSettings.shared.$showAISessions
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.objectWillChange.send() }
+            }
         settingsObserver = AppSettings.shared.$refreshInterval
             .dropFirst()
             .removeDuplicates()
@@ -142,6 +166,7 @@ final class MenuModel: ObservableObject {
                 MainActor.assumeIsolated {
                     self?.pendingPlan = nil
                     self?.pendingBatchPlans = nil
+                    self?.pendingAgentAction = nil
                     self?.forceCloseOffer = nil
                 }
             }
@@ -204,7 +229,9 @@ final class MenuModel: ObservableObject {
                     }
                 }
                 let ignored = Set(AppSettings.shared.ignoredPorts)
-                let listeningPorts = Set(snapshot.activities.map(\.listener.port))
+                let listeningPorts = Set(snapshot.activities
+                    .filter { AppSettings.shared.showAISessions || $0.agentSession == nil }
+                    .map(\.listener.port))
                 if let previousListeningPorts {
                     if !listeningPorts.subtracting(previousListeningPorts).subtracting(ignored).isEmpty {
                         DoorSound.doorOpen.play()
@@ -239,6 +266,81 @@ final class MenuModel: ObservableObject {
         } catch {
             post(Notice(kind: .warning, text: L("Close unavailable: \(error.localizedDescription)", "无法关闭：\(error.localizedDescription)")))
         }
+    }
+
+    /// Plans closing the browser an AI session's browser tool launched; the review page confirms it.
+    func previewCloseBrowser(_ activity: Activity) async {
+        guard !isPreparingClose && !isClosing, let browserPID = activity.agentSession?.browserUse?.browserPID else { return }
+        let title = activity.agentSession?.title(cwd: activity.process.cwd) ?? activity.inference.label
+        isPreparingClose = true
+        defer { isPreparingClose = false }
+        notice = nil
+        do {
+            let sessionPID = activity.process.pid
+            let plan = try await Task.detached(priority: .utility) {
+                try AgentControl.planCloseBrowser(sessionPID: sessionPID, browserPID: browserPID, probe: .live)
+            }.value
+            pendingAgentAction = .closeBrowser(plan, title: title)
+        } catch {
+            post(Notice(kind: .warning, text: L("Can't close the browser: \(error.localizedDescription)", "无法关闭浏览器：\(error.localizedDescription)")))
+        }
+    }
+
+    /// Plans ending the session that holds computer use; the review page confirms it.
+    func previewReleaseComputerUse(_ activity: Activity) async {
+        guard !isPreparingClose && !isClosing, activity.agentSession?.computerUse != nil else { return }
+        let title = activity.agentSession?.title(cwd: activity.process.cwd) ?? activity.inference.label
+        isPreparingClose = true
+        defer { isPreparingClose = false }
+        notice = nil
+        do {
+            let sessionPID = activity.process.pid
+            let plan = try await Task.detached(priority: .utility) {
+                try AgentControl.planReleaseComputerUse(sessionPID: sessionPID, probe: .live)
+            }.value
+            pendingAgentAction = .releaseComputerUse(plan, title: plan.sessionName ?? title)
+        } catch {
+            post(Notice(kind: .warning, text: L("Can't release computer use: \(error.localizedDescription)", "无法释放电脑操控：\(error.localizedDescription)")))
+        }
+    }
+
+    func confirmAgentAction() async {
+        guard let action = pendingAgentAction, !isClosing else { return }
+        isClosing = true
+        defer { isClosing = false }
+        let text: String
+        var kind = NoticeKind.success
+        do {
+            switch action {
+            case .closeBrowser(let plan, let title):
+                let outcome = try await Task.detached(priority: .utility) {
+                    try AgentControl.closeBrowser(plan, probe: .live)
+                }.value
+                if outcome == .stillRunning {
+                    kind = .warning
+                    text = L("The browser \(title) opened is still running.", "\(title) 打开的浏览器仍在运行。")
+                } else {
+                    text = L("Closed the browser \(title) opened.", "已关闭 \(title) 打开的浏览器。")
+                }
+            case .releaseComputerUse(let plan, let title):
+                let outcome = try await Task.detached(priority: .utility) {
+                    try AgentControl.releaseComputerUse(plan, probe: .live)
+                }.value
+                if outcome == .stillRunning {
+                    kind = .warning
+                    text = L("\(title) is still running and holds computer use.", "\(title) 仍在运行并占用电脑操控。")
+                } else {
+                    text = L("Ended \(title); computer use is free.", "已结束 \(title)，电脑操控已释放。")
+                }
+            }
+        } catch {
+            kind = .warning
+            text = (error as? CloseError)?.signalSent == true ? error.localizedDescription
+                : L("Refused: \(error.localizedDescription)", "已拒绝：\(error.localizedDescription)")
+        }
+        pendingAgentAction = nil
+        await refresh()
+        post(Notice(kind: kind, text: text))
     }
 
     func confirmClose() async {
