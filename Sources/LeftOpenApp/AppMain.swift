@@ -147,6 +147,22 @@ final class MenuModel: ObservableObject {
             }
     }
 
+    /// Selects the port a `leftopen://port/…` link names, rescanning first if it isn't listed yet.
+    func select(_ link: PortLink) async {
+        pendingPlan = nil
+        pendingBatchPlans = nil
+        if link.match(in: snapshot.activities) == nil {
+            // Stop as soon as the port turns up; overlapping refreshes can queue a second scan.
+            Task { await refresh() }
+            repeat { try? await Task.sleep(for: .milliseconds(100)) }
+            while isRefreshing && link.match(in: snapshot.activities) == nil
+        }
+        selectedActivityID = link.match(in: snapshot.activities)?.id
+        if selectedActivityID == nil {
+            post(Notice(kind: .warning, text: L("Nothing is listening on port \(String(link.port)).", "端口 \(String(link.port)) 没有监听进程。")))
+        }
+    }
+
     private func scheduleRefresh(_ interval: RefreshInterval) {
         refreshLoop?.cancel()
         refreshLoop = nil
@@ -410,6 +426,20 @@ final class MenuModel: ObservableObject {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appearanceObserver: AnyCancellable?
+    @MainActor weak var model: MenuModel?
+
+    /// Links only show a port. Nothing is closed or changed from a URL.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let link = urls.lazy.compactMap(PortLink.init).first else { return }
+        Task { @MainActor in
+            // A link that launches the app can arrive before the menu bar item exists.
+            for _ in 0..<20 where model == nil { try? await Task.sleep(for: .milliseconds(100)) }
+            guard let model else { return }
+            LinkPanel.show(model: model)   // first: a scan can take seconds on a busy Mac
+            await model.select(link)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         appearanceObserver = AppSettings.shared.$appearance.sink { preference in
@@ -432,6 +462,7 @@ struct LeftOpenApp: App {
         MenuBarExtra {
             MenuPanel(model: model)
         } label: {
+            let _ = appDelegate.model = model
             HStack(spacing: 3) {
                 if model.notice?.kind == .error {
                     Image(systemName: "exclamationmark.triangle")
